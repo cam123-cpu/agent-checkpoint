@@ -18,7 +18,6 @@ Every company is its own folder and its own databases, so no query can cross com
 from __future__ import annotations
 
 import hashlib
-import hmac
 import json
 import os
 import re
@@ -56,6 +55,7 @@ class Registry:
         self._orgs: dict[str, Gateway] = {}
         self._intel: Intel | None = None
         self._accounts: Accounts | None = None
+        self._keys_cache: tuple[tuple, dict] | None = None  # (file stamp, keys): keys.json is read once per change
 
     # --- setup ----------------------------------------------------------------------
 
@@ -77,6 +77,7 @@ class Registry:
             return json.load(f)
 
     def _save_keys(self, keys: dict) -> None:
+        self._keys_cache = None
         tmp = self._keys_path + ".tmp"
         with open(tmp, "w") as f:
             json.dump(keys, f, indent=2)
@@ -218,15 +219,21 @@ class Registry:
     # --- use ------------------------------------------------------------------------
 
     def lookup(self, key: str) -> dict | None:
-        """Constant-time match of a presented key against the stored hashes."""
-        if not key or not os.path.exists(self._keys_path):
+        """Match a presented key's SHA-256 against the stored hashes, from an in-memory copy of keys.json that is
+        re-read whenever the file changes (a key revoked by another process stops working on its next use)."""
+        if not key:
             return None
-        h = _hash(key)
-        found = None
-        for stored, who in self._load_keys().items():
-            if hmac.compare_digest(stored, h):
-                found = who
-        return found
+        try:
+            st = os.stat(self._keys_path)
+        except OSError:
+            return None
+        stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
+        cached = self._keys_cache
+        if cached is None or cached[0] != stamp:
+            cached = (stamp, self._load_keys())
+            self._keys_cache = cached
+        who = cached[1].get(_hash(key))  # a dict lookup on a hash of the key: reveals nothing about stored keys
+        return dict(who) if who else None
 
     @staticmethod
     def _policy_watcher(path: str, gw: Gateway):

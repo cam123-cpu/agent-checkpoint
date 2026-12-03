@@ -18,7 +18,8 @@ Security, in the order a request meets it:
      third-party), frame-ancestors none, nosniff, no-referrer, Permissions-Policy, COOP,
      no-store for every API answer.
   3. Size limits: 256 KB JSON, 1 MB CSV, before anything is read.
-  4. Rate limits: per key and per session (600 a minute); sign-in has its own stricter limits.
+  4. Rate limits: per key and per session (600 a minute), wrong keys per address (30 a minute); sign-in has
+     its own stricter limits.
   5. Auth on the server for every route; role checks; every query scoped to the caller's company.
   6. Web requests need `X-Requested-With: fetch` (a cross-site page can't add it without a CORS
      preflight, which this server never grants) and a same-site Origin on changes. The session
@@ -79,6 +80,7 @@ class ServerConfig:
     trusted_proxies: tuple[str, ...] = ("127.0.0.1", "::1")
     public_origin: str = ""              # e.g. https://checkpoint.acme.com (extra allowed Origin)
     requests_per_minute: int = 600
+    bad_keys_per_minute: int = 30        # per client address: wrong or unknown keys, then 429
 
 
 class RateLimiter:
@@ -161,6 +163,7 @@ def make_server(registry: Registry, host: str = "127.0.0.1", port: int = 8077, c
         except (ValueError, OSError, TypeError):
             return None
     limiter = RateLimiter(cfg.requests_per_minute)
+    bad_keys = RateLimiter(cfg.bad_keys_per_minute)
     cookie_name = "__Host-cp_session" if cfg.secure_cookies else "cp_session"
     accounts = registry.accounts()
 
@@ -257,6 +260,8 @@ def make_server(registry: Registry, host: str = "127.0.0.1", port: int = 8077, c
             key = auth[7:] if auth.startswith("Bearer ") else ""
             who = registry.lookup(key)
             if who is None or who["kind"] != kind:
+                if not bad_keys.allow("bad-key:" + self._ip()):
+                    raise HTTPError(429, "too many wrong keys from this address: wait a minute", {"Retry-After": "60"})
                 raise HTTPError(401, f"{kind} key required")
             if not limiter.allow(f"key:{who['org']}:{who['kind']}:{who['name']}"):
                 raise HTTPError(429, "rate limit: slow down", {"Retry-After": "60"})
