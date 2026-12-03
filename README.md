@@ -174,7 +174,7 @@ operator points both at one network database.
 | `bank_change`, `shared_account` | pause / block | Any bank change needs a phone call to the number on file; another vendor's account is blocked |
 | `amount_magnitude`, `po_*`, `no_po` | block / pause | Decimal slips, overruns, wrong or exhausted POs |
 | `duplicate_payment`, `duplicate_pending`, `near_duplicate` | block / pause | Same invoice twice (`INV-0042` = `inv 42`), even while the first is awaiting approval |
-| `approval_limit`, `split_payment`, `amount_outlier` | pause | Over the limit, split under it, or far from the vendor's own history (robust z-score) |
+| `approval_limit`, `split_payment`, `amount_outlier` | pause | Over the limit, split under it (within 3 days, or over 30 days when the bills are close to the limit), or far from the vendor's own history (robust z-score) |
 | `refund_*`, `edit_paid_record` | block | Refunds to new accounts or over the original; editing paid records |
 
 ### What "tamper-evident" means here

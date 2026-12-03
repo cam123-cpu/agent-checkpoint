@@ -41,6 +41,8 @@ class Policy:
     near_duplicate_days: int = 10
     similar_invoice_days: int = 90             # nearly the same invoice number and amount (within 1%): pause
     split_window_days: int = 3
+    split_lookback_days: int = 30              # ...and bills near the limit (see check_split), this far back
+    split_near_limit: float = 0.75
     outlier_z: float = 4.0
     outlier_min_history: int = 8
     new_vendor_days: int = 30

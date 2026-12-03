@@ -244,3 +244,30 @@ def test_check_failure_fails_closed(gw, monkeypatch):
     d = gw.submit(pay(), agent_id="ap")
     assert d.verdict is Verdict.BLOCK and "checkpoint_error" in checks(d)
     assert gw.org.store.payments() == []
+
+
+def test_bills_just_under_the_limit_spaced_past_the_short_window_still_pause(gw, clock):
+    """Audit M-1 (poc_split): eight bills of about $9,999 four days apart all went through with no human."""
+    verdicts = []
+    for i in range(8):
+        d = gw.submit(pay(f"S{i}", 9_999_00 - i * 100, f"INV-S{i}", po="PO-BIG"), agent_id="ap")
+        verdicts.append(d.verdict)
+        if d.ticket_id:
+            break
+        clock.advance(days=4)
+    assert verdicts[0] is Verdict.GO and verdicts[1] is Verdict.PAUSE
+    assert "split_payment" in checks(d)
+
+
+def test_regular_small_bills_to_one_vendor_are_not_a_split(gw, clock):
+    for i in range(8):
+        d = gw.submit(pay(f"S{i}", 2_400_00, f"INV-S{i}", po="PO-BIG"), agent_id="ap")
+        assert "split_payment" not in checks(d), [f.message for f in d.findings]
+        clock.advance(days=4)
+
+
+def test_three_large_bills_in_a_month_that_add_up_past_the_limit_pause(gw, clock):
+    for i in range(3):
+        d = gw.submit(pay(f"S{i}", 8_000_00 + i * 100, f"INV-S{i}", po="PO-BIG"), agent_id="ap")
+        clock.advance(days=10)
+    assert d.verdict is Verdict.PAUSE and "split_payment" in checks(d)

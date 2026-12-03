@@ -18,7 +18,7 @@ import re
 import statistics
 import unicodedata
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from difflib import SequenceMatcher
 
 from .intel import BLOCK_AT, Intel
@@ -408,6 +408,19 @@ def check_split(req, ctx):
         return [Finding("split_payment", P, f"{len(window) + 1} payments to this vendor within "
                                             f"{ctx.policy.split_window_days} days, each under the approval limit, "
                                             f"total {money(total)}", 0.5)]
+    # Spaced out to dodge the short window: over a month, three bills each at least split_near_limit of the limit,
+    # or two within 10% of it, adding up past it.
+    near = lim * ctx.policy.split_near_limit
+    if req.amount_cents < near:
+        return []
+    since = req.on - timedelta(days=ctx.policy.split_lookback_days)
+    spaced = [a for a, on in ctx.store.pay_amounts_since(req.vendor_id, since) if on <= req.on and near <= a < lim]
+    total = sum(spaced) + req.amount_cents
+    within_10pct = req.amount_cents >= lim * 0.9 and any(a >= lim * 0.9 for a in spaced)
+    if (len(spaced) >= 2 or within_10pct) and total >= lim:
+        return [Finding("split_payment", P, f"{len(spaced) + 1} payments to this vendor within "
+                                            f"{ctx.policy.split_lookback_days} days, each just under the "
+                                            f"{money(lim)} approval limit, total {money(total)}", 0.5)]
     return []
 
 

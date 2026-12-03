@@ -295,6 +295,12 @@ class Store:
             sql, params = sql + " AND kind = ?", params + [kind]
         return [self._payment(r) for r in self.q(sql + " ORDER BY id", params)]
 
+    def pay_amounts_since(self, vendor_id: str, since: date) -> list[tuple[int, date]]:
+        """Amounts and dates of payments to a vendor since a date (no bank details decrypted)."""
+        return [(a, date.fromisoformat(on)) for a, on in self.q(
+            "SELECT amount_cents, on_date FROM payments WHERE vendor_id = ? AND kind = 'pay' AND on_date >= ? ORDER BY id",
+            (vendor_id, since.isoformat()))]
+
     def spent_on(self, agent_id: str, on: date) -> int:
         return self.q("SELECT COALESCE(SUM(amount_cents), 0) FROM payments WHERE agent_id = ? AND on_date = ?",
                       (agent_id, on.isoformat()))[0][0]
