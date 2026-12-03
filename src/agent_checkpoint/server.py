@@ -33,8 +33,10 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import re
 import secrets
+import socket
 import ssl
 import threading
 import time
@@ -105,28 +107,97 @@ class RateLimiter:
 
 
 class _Server(ThreadingHTTPServer):
-    daemon_threads = True
-    max_connections = 200  # one thread per connection: cap them, so idle sockets can't exhaust memory
+    """One thread per connection, with limits so that idle or slow sockets can't take the server down:
 
-    def __init__(self, *args, **kwargs):
+    - at most `max_connections` at once, and `max_per_address` from one address (proxies exempt);
+    - a connection must deliver a complete request line and headers within `header_seconds` of starting to
+      wait for them, and a body within `body_seconds` (totals, not per read: a byte every 29 s doesn't help);
+    - when every slot is taken, the connection that has waited longest *without* sending a request is closed
+      to make room, so a pile of half-open connections can't lock out a real request;
+    - a deeper listen backlog, so a burst of connections is queued instead of refused.
+    """
+    daemon_threads = True
+    max_connections = 200
+    max_per_address = 32
+    header_seconds = 20.0
+    body_seconds = 30.0
+    request_queue_size = 128
+
+    def __init__(self, *args, exempt: tuple[str, ...] = (), **kwargs):
         super().__init__(*args, **kwargs)
         self._slots = threading.BoundedSemaphore(self.max_connections)
+        self._exempt = set(exempt)
+        self._conns: dict = {}  # socket -> [address, state (reading | body | busy), since]
+        self._conns_lock = threading.Lock()
+        self._stop = threading.Event()
+        threading.Thread(target=self._watch, daemon=True).start()
+
+    def mark(self, sock, state: str) -> None:
+        with self._conns_lock:
+            if sock in self._conns:
+                self._conns[sock][1:] = [state, time.monotonic()]
+
+    @staticmethod
+    def _cut(sock) -> None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)  # the handler's blocked read returns, and its thread ends
+        except OSError:
+            pass
+        if os.name == "nt":  # on Windows shutdown doesn't wake a blocked read: close the descriptor as well
+            try:
+                socket.close(sock.detach())
+            except (OSError, ValueError):
+                pass
+
+    def _watch(self) -> None:
+        while not self._stop.wait(0.5):
+            now = time.monotonic()
+            with self._conns_lock:
+                late = [s for s, (_, state, since) in self._conns.items()
+                        if (state == "reading" and now - since > self.header_seconds)
+                        or (state == "body" and now - since > self.body_seconds)]
+            for s in late:
+                self._cut(s)
+
+    def _evict_idle(self) -> None:
+        with self._conns_lock:
+            idle = sorted((since, id(s), s) for s, (_, state, since) in self._conns.items() if state == "reading")
+        if idle:
+            self._cut(idle[0][2])
 
     def process_request(self, request, client_address):
-        if not self._slots.acquire(blocking=False):
-            self.shutdown_request(request)  # over the cap: drop it immediately
+        peer = client_address[0] if isinstance(client_address, tuple) else str(client_address)
+        with self._conns_lock:
+            crowded = peer not in self._exempt and sum(c[0] == peer for c in self._conns.values()) >= self.max_per_address
+        got = not crowded and self._slots.acquire(blocking=False)
+        if not crowded and not got:
+            self._evict_idle()
+            got = self._slots.acquire(timeout=2)
+        if not got:
+            self.shutdown_request(request)  # over a cap: drop it
             return
+        with self._conns_lock:
+            self._conns[request] = [peer, "reading", time.monotonic()]
         try:
             super().process_request(request, client_address)
         except Exception:
-            self._slots.release()
+            self._release(request)
             raise
+
+    def _release(self, request) -> None:
+        with self._conns_lock:
+            self._conns.pop(request, None)
+        self._slots.release()
 
     def process_request_thread(self, request, client_address):
         try:
             super().process_request_thread(request, client_address)
         finally:
-            self._slots.release()
+            self._release(request)
+
+    def server_close(self):
+        self._stop.set()
+        super().server_close()
 
     def handle_error(self, request, client_address):
         """Broken or non-TLS connections are routine on the internet: drop them without a traceback."""
@@ -175,6 +246,10 @@ def make_server(registry: Registry, host: str = "127.0.0.1", port: int = 8077, c
 
         def log_message(self, fmt, *args):
             pass
+
+        def handle_one_request(self):
+            self.server.mark(self.connection, "reading")  # waiting for a request line and headers: time-boxed
+            super().handle_one_request()
 
         # --- transport ----------------------------------------------------------------
 
@@ -238,7 +313,11 @@ def make_server(registry: Registry, host: str = "127.0.0.1", port: int = 8077, c
                 self._consumed = True
                 raise HTTPError(413, "request body is too large", {"Connection": "close"})
             self._consumed = True
-            return self.rfile.read(length)
+            self.server.mark(self.connection, "body")
+            try:
+                return self.rfile.read(length)
+            finally:
+                self.server.mark(self.connection, "busy")
 
         def _body(self, allowed: set[str] | None = None) -> dict:
             try:
@@ -738,6 +817,7 @@ def make_server(registry: Registry, host: str = "127.0.0.1", port: int = 8077, c
             return views.settings(gw, accounts.users(user.org_id))
 
         def _handle(self):
+            self.server.mark(self.connection, "busy")
             self._consumed = False
             if self.headers.get("Transfer-Encoding"):
                 # Chunked bodies aren't supported. Refuse and close, so no part of the body can be read as
@@ -795,7 +875,7 @@ def make_server(registry: Registry, host: str = "127.0.0.1", port: int = 8077, c
 
         do_DELETE = do_PATCH = do_OPTIONS = do_PUT
 
-    srv = _Server((host, port), Handler)
+    srv = _Server((host, port), Handler, exempt=cfg.trusted_proxies)
     if tls:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2

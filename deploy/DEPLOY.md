@@ -28,6 +28,13 @@ the databases, and never into the same place.
 Use `deploy/Caddyfile`. Caddy gets certificates from Let's Encrypt automatically. The checkpoint
 believes `X-Forwarded-For` and `X-Forwarded-Proto` only from `--trusted-proxy` addresses.
 
+Keep the checkpoint behind a proxy that buffers whole requests (Caddy and nginx do by default) and
+don't expose port 8077 directly. The server runs one thread per connection and protects itself
+(200 connections at most, 32 per address, request headers within 20 seconds and a body within 30,
+the longest-waiting idle connection closed to make room when full), but trusted proxy addresses are
+exempt from the per-address limit, so slow-client protection for the public internet belongs at
+the proxy.
+
 ## 3. Bot protection with Cloudflare (free plan is enough)
 
 Sign-in already has rate limits, a honeypot field and equal-time answers. A CAPTCHA-style check
