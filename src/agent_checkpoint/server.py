@@ -657,7 +657,7 @@ def make_server(registry: Registry, host: str = "127.0.0.1", port: int = 8077, c
                 if parts[2] == "reset-two-step":
                     accounts.reset_two_step(email)
                 else:
-                    accounts.set_disabled(email, parts[2] == "disable")
+                    registry.set_person_disabled(email, parts[2] == "disable")
                 gw.org.ledger.append("records", "-", {"by": user.email, "event": f"person: {parts[2]}", "person": email})
                 return self._json(200, {"users": accounts.users(user.org_id)})
             if route == "export/activity.csv" and m == "GET":

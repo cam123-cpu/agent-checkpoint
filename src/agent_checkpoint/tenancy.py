@@ -157,6 +157,32 @@ class Registry:
                 self.save_policy(org_id, replace(p, approvers=p.approvers + (user.email,)))
         return user
 
+    def set_person_disabled(self, email: str, disabled: bool) -> int:
+        """Disable or re-enable someone. Disabling also takes them off the company's approvers and revokes their
+        approver API keys, so a person who has left can't approve through a key either. Returns keys revoked."""
+        email = norm_person(email)
+        accounts = self.accounts()
+        org_id = accounts.org_of(email)
+        accounts.set_disabled(email, disabled)
+        if org_id is None:
+            return 0
+        p = self.policy(org_id)
+        if not disabled:
+            user = accounts.user(email)
+            if user and user.role in ("admin", "approver") and email not in p.approvers:
+                self.save_policy(org_id, replace(p, approvers=p.approvers + (email,)))
+            return 0
+        if email in p.approvers:
+            self.save_policy(org_id, replace(p, approvers=tuple(a for a in p.approvers if a != email)))
+        with self._lock:
+            keys = self._load_keys()
+            gone = [h for h, who in keys.items()
+                    if who["org"] == org_id and who["kind"] == "approver" and norm_person(who["name"]) == email]
+            for h in gone:
+                del keys[h]
+            self._save_keys(keys)
+        return len(gone)
+
     def update_agent(self, org_id: str, agent_id: str, scope: AgentScope) -> None:
         p = self.policy(org_id)
         if agent_id not in p.agents:
@@ -236,6 +262,7 @@ class Registry:
                       signer, SandboxRail(store, Verifier(signer.public_pem())), notifier, None)
         org.intel = self.intel()
         gw = Gateway(org)
+        gw.person_disabled = self.accounts().is_disabled
         with self._lock:
             self._orgs[org_id] = gw
         return gw

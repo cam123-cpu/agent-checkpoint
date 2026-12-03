@@ -303,3 +303,39 @@ def test_logged_decision_without_its_stored_request_is_refused_not_a_crash(gw):
         gw.submit(pay("Z1"), agent_id="ap")
     assert e.value.status == 409
     assert gw.status("Z1", "ap")["returned"] == "block"  # logged as GO, never executed: not reported as done
+
+
+def test_disabled_person_can_no_longer_approve_with_their_api_key(tmp_path):
+    """Audit M-2 (P9): disabling someone left them in the approvers and their approver key still worked."""
+    from datetime import date
+
+    from agent_checkpoint.policy import AgentScope
+    from agent_checkpoint.store import Vendor
+    from agent_checkpoint.tenancy import Registry
+    reg = Registry(str(tmp_path))
+    reg.create_org("acme", "Acme")
+    reg.save_policy("acme", replace(reg.policy("acme"), mode="enforce"))
+    reg.add_agent("acme", "ap", AgentScope(("pay",), 100_000_00, 200_000_00))
+    key = reg.add_approver("acme", "Bob@Acme.com")
+    reg.add_user("acme", "bob@acme.com", "approver", "correct horse battery staple")
+    gw = reg.gateway("acme")
+    gw.org.store.upsert_vendor(Vendor("V1", "Acme Supplies", ACCT, ("acmesupplies.com",), date(2024, 1, 1)))
+    d = gw.submit(pay(amount=20_000_00, po="PO-NONE"), agent_id="ap")
+    name = reg.lookup(key)["name"]
+    assert reg.set_person_disabled("bob@acme.com", True) == 1
+    assert "bob@acme.com" not in reg.policy("acme").approvers and reg.lookup(key) is None
+    with pytest.raises(CheckpointError) as e:
+        gw.resolve(d.ticket_id, name, True)
+    assert e.value.status == 403 and gw.org.store.payments() == []
+    reg.set_person_disabled("bob@acme.com", False)  # re-enabled: back on the approvers, but the old key stays revoked
+    assert "bob@acme.com" in reg.policy("acme").approvers and reg.lookup(key) is None
+
+
+def test_disabled_web_account_cannot_approve_even_if_still_listed(tmp_path):
+    from agent_checkpoint.tenancy import Registry
+    reg = Registry(str(tmp_path))
+    reg.create_org("acme", "Acme")
+    reg.add_user("acme", "bob@acme.com", "approver", "correct horse battery staple")
+    reg.accounts().set_disabled("bob@acme.com", True)  # e.g. disabled directly in the database
+    gw = reg.gateway("acme")
+    assert "bob@acme.com" in gw.org.policy.approvers and gw.person_disabled("bob@acme.com")

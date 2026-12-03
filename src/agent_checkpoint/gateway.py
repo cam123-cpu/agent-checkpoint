@@ -110,6 +110,7 @@ class Gateway:
     def __init__(self, org: Org, clock: Callable[[], datetime] = utcnow):
         self.org = org
         self.clock = clock
+        self.person_disabled: Callable[[str], bool] = lambda person: False  # set by Registry from web accounts
 
     # --- agents -----------------------------------------------------------------------
 
@@ -285,7 +286,7 @@ class Gateway:
             if t["status"] != "open":
                 raise CheckpointError(409, f"ticket is already {t['status']}")
             req = ActionRequest.from_stored(t["request"])
-            if approver not in org.policy.approvers:
+            if approver not in org.policy.approvers or self.person_disabled(approver):
                 raise CheckpointError(403, f"{approver} is not an approver for {org.name}")
             if req.instructed_by and norm_person(req.instructed_by.identity) == approver:
                 raise CheckpointError(403, "the person who asked for an action can't approve it")
@@ -343,7 +344,7 @@ class Gateway:
 
     def report_fraud(self, request_id: str, reporter: str) -> None:
         """For blocked actions (no ticket): send what was seen to the shared fraud network."""
-        if norm_person(reporter) not in self.org.policy.approvers:
+        if norm_person(reporter) not in self.org.policy.approvers or self.person_disabled(norm_person(reporter)):
             raise CheckpointError(403, "only approvers can report fraud")
         previous = self.org.ledger.find(request_id, "decision")
         if previous is None:

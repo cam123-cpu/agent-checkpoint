@@ -112,8 +112,9 @@ def cmd_add_user(args) -> int:
 
 
 def cmd_user_state(args, disabled: bool) -> int:
-    _registry(args).accounts().set_disabled(args.email, disabled)
-    print(f"{args.email} {'disabled; their sessions are ended' if disabled else 'enabled'}")
+    revoked = _registry(args).set_person_disabled(args.email, disabled)
+    print(f"{args.email} {'disabled; their sessions are ended' if disabled else 'enabled'}"
+          + (f", {revoked} approver key{'s' if revoked != 1 else ''} revoked" if revoked else ""))
     return 0
 
 
