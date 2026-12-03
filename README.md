@@ -126,13 +126,14 @@ a paid invoice, and a payment to a vendor that doesn't exist.
 |---|---|---|
 | Incidents stopped | 113 / 120 | 113 / 120 |
 | Over-limit / bank-change actions sent to a human | 68 / 68 | 68 / 68 |
-| Clean actions interrupted | 6 / 536 (1.1%)\* | **1 / 536 (0.2%)** |
+| Clean actions interrupted | 9 / 536 (1.7%)\* | **3 / 536 (0.6%)** |
 | Money lost to incidents | $1,378,500 (it only watches) | $45,900 |
 | Slowest decision | < 2 ms | < 2 ms |
 
 \*Shadow still tells the agent to proceed. A block is recorded and is not written into the books:
-not the vendor's account, not the payment, and not the purchase order. Those 6 clean interruptions
-are splits that look like a normal second bill.
+not the vendor's account, not the payment, and not the purchase order. Those clean interruptions
+are splits that look like a normal second bill (the 30-day split check, added after a security
+audit, accounts for the rise from 1 to 3 in enforce mode).
 
 **The 7 misses are honest misses.** Six are the *first* half of a split payment, which looks
 normal on its own (the second half is always caught). One is a 3x amount at a vendor whose
@@ -151,7 +152,7 @@ operator points both at one network database.
 |---|---|
 | `models.py` | The request: what, why, who. Validated strictly. Agents can't set the payee, the date or their own identity. Money is integer cents |
 | `checks.py` | 19 pure checks. Strictest verdict wins; noisy-OR risk; **fails closed** if a check errors; learning from approvals changes ranking, never verdicts |
-| `gateway.py` | `submit` / `resolve`. Shadow vs enforce, tickets, two-person approval, expiry, a **re-check at approval time**, idempotent retries, serialized check-then-execute |
+| `gateway.py` | `submit` / `resolve`. Shadow vs enforce, tickets, two-person approval, expiry, a **re-check at approval time**, idempotent retries, serialized check-then-record, rail called outside the lock |
 | `receipts.py` · `rails.py` | Ed25519-signed, 10-minute, single-use receipts. The rail pays only what a receipt says, to the account it names. Partners can verify with the public key |
 | `ledger.py` | Append-only, hash-chained, HMAC-signed log; publish `head` to make truncation detectable |
 | `intel.py` | Shared fraud network: blind-indexed accounts and domains reported by any company |
@@ -165,8 +166,8 @@ operator points both at one network database.
 |---|---|---|
 | `agent_scope`, `daily_cap`, `burst` | block / pause | Agent outside its licence, spending too fast, or stuck in a loop |
 | `provenance`, `currency` | block | No evidence, nobody who asked, wrong currency |
-| `unknown_vendor`, `lookalike_vendor`, `new_vendor`, `new_vendor_large` | block / pause | Fake, hallucinated or look-alike payees, and any payment to a vendor added in the last 30 days |
-| `known_fraud` | block | The account the money would go to, or an account or domain named in the request, reported by any company on this installation |
+| `unknown_vendor`, `lookalike_vendor`, `new_vendor`, `new_vendor_large` | block / pause | Fake, hallucinated or look-alike payees, and any payment to a vendor added in the last 30 days (which the person who added it can't approve). Vendors new to an existing list are dated the day they are imported |
+| `known_fraud` | block / pause | The account the money would go to, or an account or domain named in the request, reported by other companies on this installation. Blocks when two or more companies reported it; one report pauses; an account or domain already in your own vendor list only ever pauses, so one company can't block another's real vendor. Reports lapse after a year (`fraud-reports`, `withdraw-fraud-report`) |
 | `display_name_spoof` | block | The sender's name shows one address and the message came from another |
 | `lookalike_domain`, `unknown_sender` | block / pause | Invoices and requests from domains that aren't the vendor's. A punycode name counts only when the decoded name is close |
 | `invoice_account_differs` | pause | Invoice prints a different account (redirection, prompt injection). Payment still goes to the account on file |
@@ -174,14 +175,21 @@ operator points both at one network database.
 | `bank_change`, `shared_account` | pause / block | Any bank change needs a phone call to the number on file; another vendor's account is blocked |
 | `amount_magnitude`, `po_*`, `no_po` | block / pause | Decimal slips, overruns, wrong or exhausted POs |
 | `duplicate_payment`, `duplicate_pending`, `near_duplicate` | block / pause | Same invoice twice (`INV-0042` = `inv 42`), even while the first is awaiting approval |
-| `approval_limit`, `split_payment`, `amount_outlier` | pause | Over the limit, split under it, or far from the vendor's own history (robust z-score) |
+| `approval_limit`, `split_payment`, `amount_outlier` | pause | Over the limit, split under it (within 3 days, or over 30 days when the bills are close to the limit), or far from the vendor's own history (robust z-score) |
 | `refund_*`, `edit_paid_record` | block | Refunds to new accounts or over the original; editing paid records |
 
 ### What "tamper-evident" means here
 
 Triggers refuse UPDATE and DELETE. Every entry chains to the previous one and is HMAC-signed, so a
-rewrite fails `verify()` even if someone with file access drops the triggers. Deleting the newest
-entries is caught by comparing with a published `head`. Claim **tamper-evident**, not "impossible
+rewrite fails `verify()` even if someone with file access drops the triggers, **as long as they
+can't read the signing key**. By default that key sits next to the ledger in the data folder, and
+someone who can write that folder can rewrite and re-sign the whole log. So, for a log you rely on:
+set `CHECKPOINT_LEDGER_KEY_DIR` to keep each company's key outside the data folder (the server warns
+while a key is still next to its ledger), and turn on `"publish_head": true` in `notify.json` to
+send the latest hash to your webhook's channel. Check a saved head with
+`agent-checkpoint verify acme --expect '{"seq": 120, "hash": "..."}'` or
+`GET /v1/ledger/verify?seq=120&hash=...`; that also catches deleted newest entries. Claim
+**tamper-evident against people who can't reach the key or the published heads**, not "impossible
 to edit".
 
 ## Running it for a real pilot

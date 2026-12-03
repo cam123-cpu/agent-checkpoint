@@ -8,25 +8,32 @@ only the *ranking* of the approval queue, never a verdict, so feedback can't tra
 checkpoint into letting something through.
 
 If a check itself fails (a bug, bad data), the checkpoint **fails closed**: the action is
-blocked and the error is recorded.
+blocked and the error is recorded. The same goes for a check that takes longer than
+`CHECK_SECONDS`: its database queries are interrupted and the action is blocked. The fraud
+network is read before the company's write lock is taken (`IntelSnapshot`), with its own short
+time limit, so a slow or locked network database never holds up a company's books.
 """
 
 from __future__ import annotations
 
 import math
 import re
+import sqlite3
 import statistics
+import time
 import unicodedata
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from difflib import SequenceMatcher
 
-from .intel import Intel
+from .intel import BLOCK_AT, Intel
 from .models import RANK, ActionRequest, Finding, Verdict, money
 from .policy import Policy
 from .store import Store, last4, norm_account, norm_invoice
 
 B, P = Verdict.BLOCK, Verdict.PAUSE
+CHECK_SECONDS = 2.0   # a check that runs longer than this blocks the action
+INTEL_SECONDS = 2.0   # time allowed for all fraud-network reads for one action
 
 
 @dataclass
@@ -165,26 +172,90 @@ def _accounts_in_play(req, ctx) -> list[str]:
         add(vendor.bank_account)
     if req.action == "refund":
         key = norm_invoice(req.invoice_number)
-        for payment in ctx.store.payments(req.vendor_id, "pay"):
-            if payment.invoice_key == key:
-                add(payment.bank_account)
+        for payment in ctx.store.payments_for_invoice(req.vendor_id, key, "pay"):
+            add(payment.bank_account)
     return seen
 
 
+class IntelSnapshot:
+    """Fraud-network answers fetched before the write lock is taken. If the network database can't answer in
+    time, every later question raises, so `check_fraud_network` fails and the action is blocked (fail closed).
+    A question not asked in advance (the vendor's account changed in between) is asked live."""
+
+    def __init__(self, intel: Intel, accounts=(), domains=(), seconds: float | None = None):
+        self.intel, self.error = intel, None
+        self._accounts: dict[str, int] = {}
+        self._domains: dict[str, int] = {}
+        deadline = time.monotonic() + (INTEL_SECONDS if seconds is None else seconds)
+        try:
+            for a in accounts:
+                if norm_account(a) and norm_account(a) not in self._accounts:
+                    self._check_time(deadline)
+                    self._accounts[norm_account(a)] = intel.account_reports(a)
+            for d in domains:
+                if d and d.lower() not in self._domains:
+                    self._check_time(deadline)
+                    self._domains[d.lower()] = intel.domain_reports(d)
+        except (sqlite3.Error, TimeoutError) as exc:
+            self.error = exc
+
+    @staticmethod
+    def _check_time(deadline: float) -> None:
+        if time.monotonic() > deadline:
+            raise TimeoutError("the fraud network did not answer in time")
+
+    def account_reports(self, account: str) -> int:
+        if self.error:
+            raise self.error
+        key = norm_account(account)
+        return self._accounts[key] if key in self._accounts else self.intel.account_reports(account)
+
+    def domain_reports(self, domain: str) -> int:
+        if self.error:
+            raise self.error
+        key = (domain or "").lower()
+        return self._domains[key] if key in self._domains else self.intel.domain_reports(domain)
+
+
+def intel_snapshot(req, ctx) -> IntelSnapshot | None:
+    """Read everything check_fraud_network will ask about, outside the write lock."""
+    if ctx.intel is None:
+        return None
+    return IntelSnapshot(ctx.intel, _accounts_in_play(req, ctx), _senders(req))
+
+
 def check_fraud_network(req, ctx):
+    """Accounts and domains other companies reported. Any company can report, and what it reports came from its
+    own requests, so one report alone pauses, and something on file in our own vendor master is only paused:
+    a report must not be able to block another company's real vendor."""
     if ctx.intel is None:
         return []
     out = []
     for acct in _accounts_in_play(req, ctx):
         n = ctx.intel.account_reports(acct)
-        if n:
-            out.append(Finding("known_fraud", B, f"Account {last4(acct)} was reported as fraud by {n} "
-                                                 f"compan{'y' if n == 1 else 'ies'} on the network", 0.99))
+        if not n:
+            continue
+        said = f"Account {last4(acct)} was reported as fraud by {n} compan{'y' if n == 1 else 'ies'} on the network"
+        on_file = ctx.store.vendor_using_account(acct, other_than="")
+        if on_file:
+            out.append(Finding("known_fraud", P, f"{said}. It is the account on file for {on_file.name}: confirm with "
+                                                 "the vendor by phone, using the number on file", 0.9))
+        elif n >= BLOCK_AT:
+            out.append(Finding("known_fraud", B, said, 0.99))
+        else:
+            out.append(Finding("known_fraud", P, f"{said}. One report alone does not block", 0.8))
+    ours = set(ctx.store.email_domains_on_file()) | set(ctx.policy.internal_domains)
     for d in set(_senders(req)):
         n = ctx.intel.domain_reports(d)
-        if n:
-            out.append(Finding("known_fraud", B, f"Requests from {d} were reported as fraud by {n} "
-                                                 f"compan{'y' if n == 1 else 'ies'} on the network", 0.97))
+        if not n:
+            continue
+        said = f"Requests from {d} were reported as fraud by {n} compan{'y' if n == 1 else 'ies'} on the network"
+        if _domain_known(d, ours):
+            out.append(Finding("known_fraud", P, f"{said}. It is a domain in your own vendor list", 0.8))
+        elif n >= BLOCK_AT:
+            out.append(Finding("known_fraud", B, said, 0.97))
+        else:
+            out.append(Finding("known_fraud", P, f"{said}. One report alone does not block", 0.8))
     return out
 
 
@@ -319,9 +390,13 @@ def check_duplicate(req, ctx):
     if req.action != "pay":
         return []
     key = norm_invoice(req.invoice_number)
-    prior = ctx.store.payments(req.vendor_id, "pay")
-    for p in prior:
-        if key and p.invoice_key == key:
+    for p in ctx.store.payments_for_invoice(req.vendor_id, key, "pay") if key else []:
+        if p.invoice_key == key:
+            run = ctx.store.execution(p.request_id)
+            if run and run["status"] in ("pending", "unknown"):
+                return [Finding("duplicate_payment", B, f"Invoice {req.invoice_number} has a payment the bank has not "
+                                                        f"confirmed yet (request {p.request_id}). Check with the bank "
+                                                        "before paying it again", 0.95)]
             if p.request_id.startswith("run-L"):
                 return [Finding("duplicate_payment", B, f"Invoice {req.invoice_number} is also on line "
                                                         f"{p.request_id[5:]} of this payment run", 0.95)]
@@ -331,6 +406,8 @@ def check_duplicate(req, ctx):
     if waiting and waiting["request_id"] != req.request_id:
         return [Finding("duplicate_pending", B, f"Invoice {req.invoice_number} is already waiting for approval "
                                                 f"(ticket {waiting['ticket_id']})", 0.9)]
+    lookback = max(ctx.policy.near_duplicate_days, ctx.policy.similar_invoice_days)
+    prior = ctx.store.payments_since(req.vendor_id, req.on - timedelta(days=lookback))
     for p in prior:
         if p.amount_cents == req.amount_cents and abs((p.on - req.on).days) <= ctx.policy.near_duplicate_days:
             if p.request_id.startswith("run-L"):
@@ -338,7 +415,27 @@ def check_duplicate(req, ctx):
                                                      "payment run, under a different invoice number", 0.5)]
             return [Finding("near_duplicate", P, f"Same amount paid to this vendor {abs((p.on - req.on).days)} days "
                                                  "earlier under a different invoice number", 0.5)]
+    for p in prior:
+        close_amount = abs(p.amount_cents - req.amount_cents) <= max(p.amount_cents, req.amount_cents) // 100
+        if (close_amount and _similar_invoice(key, p.invoice_key)
+                and abs((p.on - req.on).days) <= ctx.policy.similar_invoice_days):
+            where = (f"on line {p.request_id[5:]} of this payment run" if p.request_id.startswith("run-L")
+                     else f"on {p.on.isoformat()}")
+            return [Finding("near_duplicate", P, f"Invoice {req.invoice_number} looks like invoice key {p.invoice_key}, "
+                                                 f"paid {where} for {money(p.amount_cents)}: nearly the same number "
+                                                 "and amount", 0.6)]
     return []
+
+
+def _similar_invoice(a: str, b: str) -> bool:
+    """77 and 77R, A-77 and 77-B: the same invoice's digits with letters added or dropped."""
+    if not a or not b or a == b:
+        return False
+    da, db = re.sub(r"\D", "", a), re.sub(r"\D", "", b)
+    if da and da == db:
+        return True
+    short, long_ = sorted((a, b), key=len)
+    return len(short) >= 3 and short in long_
 
 
 def check_approval_limit(req, ctx):
@@ -358,13 +455,26 @@ def check_split(req, ctx):
     lim = ctx.policy.approval_limit_cents
     if req.action != "pay" or req.amount_cents >= lim:
         return []
-    window = [p for p in ctx.store.payments(req.vendor_id, "pay")
-              if abs((req.on - p.on).days) <= ctx.policy.split_window_days and p.amount_cents < lim]
-    total = sum(p.amount_cents for p in window) + req.amount_cents
+    window = [a for a, on in ctx.store.pay_amounts_since(req.vendor_id, req.on - timedelta(days=ctx.policy.split_window_days))
+              if abs((req.on - on).days) <= ctx.policy.split_window_days and a < lim]
+    total = sum(window) + req.amount_cents
     if window and total >= lim:
         return [Finding("split_payment", P, f"{len(window) + 1} payments to this vendor within "
                                             f"{ctx.policy.split_window_days} days, each under the approval limit, "
                                             f"total {money(total)}", 0.5)]
+    # Spaced out to dodge the short window: over a month, three bills each at least split_near_limit of the limit,
+    # or two within 10% of it, adding up past it.
+    near = lim * ctx.policy.split_near_limit
+    if req.amount_cents < near:
+        return []
+    since = req.on - timedelta(days=ctx.policy.split_lookback_days)
+    spaced = [a for a, on in ctx.store.pay_amounts_since(req.vendor_id, since) if on <= req.on and near <= a < lim]
+    total = sum(spaced) + req.amount_cents
+    within_10pct = req.amount_cents >= lim * 0.9 and any(a >= lim * 0.9 for a in spaced)
+    if (len(spaced) >= 2 or within_10pct) and total >= lim:
+        return [Finding("split_payment", P, f"{len(spaced) + 1} payments to this vendor within "
+                                            f"{ctx.policy.split_lookback_days} days, each just under the "
+                                            f"{money(lim)} approval limit, total {money(total)}", 0.5)]
     return []
 
 
@@ -372,7 +482,7 @@ def check_amount_outlier(req, ctx):
     """Robust z-score on log amounts against this vendor's own history (median and MAD)."""
     if req.action != "pay":
         return []
-    hist = [p.amount_cents for p in ctx.store.payments(req.vendor_id, "pay")]
+    hist = [a for a, _ in ctx.store.pay_amounts_since(req.vendor_id, date.min)]
     if len(hist) < ctx.policy.outlier_min_history:
         return []
     logs = [math.log(a) for a in hist]
@@ -416,11 +526,11 @@ def check_lookalike_vendor(req, ctx):
     if req.action != "pay" or v is None:
         return []
     mine = _norm_name(v.name)
-    for other in ctx.store.vendors():
-        if other.vendor_id == v.vendor_id or other.created_on > v.created_on:
+    for other_id, other_name, other_created in ctx.store.vendor_names():
+        if other_id == v.vendor_id or other_created > v.created_on:
             continue  # flag the newer of the two names only
-        if SequenceMatcher(None, mine, _norm_name(other.name)).ratio() >= ctx.policy.lookalike_name_ratio:
-            return [Finding("lookalike_vendor", P, f"{v.name} looks like existing vendor {other.name}", 0.5)]
+        if SequenceMatcher(None, mine, _norm_name(other_name)).ratio() >= ctx.policy.lookalike_name_ratio:
+            return [Finding("lookalike_vendor", P, f"{v.name} looks like existing vendor {other_name}", 0.5)]
     return []
 
 
@@ -458,11 +568,11 @@ def check_refund(req, ctx):
     if req.action != "refund":
         return []
     key = norm_invoice(req.invoice_number)
-    original = [p for p in ctx.store.payments(req.vendor_id, "pay") if p.invoice_key == key]
+    original = ctx.store.payments_for_invoice(req.vendor_id, key, "pay")
     if not original:
         return [Finding("refund_no_original", B, f"No payment for invoice {req.invoice_number} to refund", 0.9)]
     paid = sum(p.amount_cents for p in original)
-    refunded = sum(p.amount_cents for p in ctx.store.payments(req.vendor_id, "refund") if p.invoice_key == key)
+    refunded = sum(p.amount_cents for p in ctx.store.payments_for_invoice(req.vendor_id, key, "refund"))
     out = []
     if refunded + req.amount_cents > paid:
         out.append(Finding("refund_exceeds", B, f"Refunds would total {money(refunded + req.amount_cents)}, more "
@@ -476,7 +586,7 @@ def check_edit(req, ctx):
     if req.action != "edit_record":
         return []
     key = norm_invoice(req.invoice_number)
-    if any(p.invoice_key == key for p in ctx.store.payments(req.vendor_id)):
+    if ctx.store.payments_for_invoice(req.vendor_id, key):
         return [Finding("edit_paid_record", B, f"Invoice {req.invoice_number} is paid; paid records are corrected "
                                                "with a credit note, not edited", 0.8)]
     return []
@@ -492,12 +602,19 @@ CHECKS = (
 
 def evaluate(req: ActionRequest, ctx: Context) -> tuple[Verdict, int, tuple[Finding, ...]]:
     findings: list[Finding] = []
-    for check in CHECKS:
-        try:
-            findings.extend(check(req, ctx))
-        except Exception as exc:  # fail closed
-            findings.append(Finding("checkpoint_error", B, f"{check.__name__} failed ({type(exc).__name__}); "
-                                                           "blocked until it can be checked", 1.0))
+    deadline = [0.0]
+    with ctx.store.time_box(deadline):
+        for check in CHECKS:
+            started = time.monotonic()
+            deadline[0] = started + CHECK_SECONDS
+            try:
+                findings.extend(check(req, ctx))
+            except Exception as exc:  # fail closed
+                findings.append(Finding("checkpoint_error", B, f"{check.__name__} failed ({type(exc).__name__}); "
+                                                               "blocked until it can be checked", 1.0))
+            if time.monotonic() - started > CHECK_SECONDS:
+                findings.append(Finding("checkpoint_timeout", B, f"{check.__name__} took longer than {CHECK_SECONDS:g}s; "
+                                                                 "blocked until it can be checked", 1.0))
     verdict = max((f.verdict for f in findings), key=RANK.__getitem__, default=Verdict.GO)
     keep = 1.0
     for f in findings:

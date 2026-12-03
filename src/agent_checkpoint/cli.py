@@ -12,10 +12,12 @@
     agent-checkpoint serve --dev                  (plain HTTP on localhost for development only)
     agent-checkpoint mcp                          (reads CHECKPOINT_AGENT_KEY; --url for a remote checkpoint)
     agent-checkpoint tickets acme | approve acme T-... --as cfo@acme.com [--callback-verified] | reject ...
-    agent-checkpoint report acme [--since 2026-10-01] | verify acme | head acme | public-key acme
+    agent-checkpoint report acme [--since 2026-10-01] | verify acme [--expect HEAD] | head acme | publish-head acme
+    agent-checkpoint public-key acme
+    agent-checkpoint fraud-reports [--org acme] | withdraw-fraud-report acme --account ... | --domain ...
     agent-checkpoint simulate [--seeds 10]
 
-Home folder: --home, or CHECKPOINT_HOME, or ./checkpoint-data.
+Home folder: --home, or CHECKPOINT_HOME, or ./checkpoint-data. Ledger keys: CHECKPOINT_LEDGER_KEY_DIR (recommended).
 """
 
 from __future__ import annotations
@@ -111,8 +113,9 @@ def cmd_add_user(args) -> int:
 
 
 def cmd_user_state(args, disabled: bool) -> int:
-    _registry(args).accounts().set_disabled(args.email, disabled)
-    print(f"{args.email} {'disabled; their sessions are ended' if disabled else 'enabled'}")
+    revoked = _registry(args).set_person_disabled(args.email, disabled)
+    print(f"{args.email} {'disabled; their sessions are ended' if disabled else 'enabled'}"
+          + (f", {revoked} approver key{'s' if revoked != 1 else ''} revoked" if revoked else ""))
     return 0
 
 
@@ -239,6 +242,20 @@ def cmd_verify(args) -> int:
     return 0 if ok else 1
 
 
+def cmd_fraud_reports(args) -> int:
+    for r in _registry(args).intel().reports(args.org):
+        print(f"{r['at'][:10]}  {r['org_id']:<20} {r['kind']:<8} {r['value']}{'  (lapsed)' if r['lapsed'] else ''}")
+    return 0
+
+
+def cmd_withdraw_fraud_report(args) -> int:
+    if not (args.account or args.domain):
+        raise ValueError("give --account or --domain")
+    n = _registry(args).intel().withdraw(args.org, account=args.account or "", domain=args.domain or "")
+    print(f"withdrew {n} report{'s' if n != 1 else ''} made by {args.org}")
+    return 0 if n else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="agent-checkpoint", description="Independent checkpoint for AI agents and money")
     p.add_argument("--home", help="data folder (default: $CHECKPOINT_HOME or ./checkpoint-data)")
@@ -298,8 +315,15 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--json", action="store_true"); s.set_defaults(fn=cmd_report)
     s = sub.add_parser("verify"); s.add_argument("org"); s.add_argument("--expect", help='published head JSON')
     s.set_defaults(fn=cmd_verify)
+    s = sub.add_parser("publish-head", help="send the ledger head to the webhook now (notify.json publish_head)")
+    s.add_argument("org")
+    s.set_defaults(fn=lambda a: print(json.dumps(_registry(a).gateway(a.org).publish_head(force=True))) or 0)
     s = sub.add_parser("head"); s.add_argument("org")
     s.set_defaults(fn=lambda a: print(json.dumps(_registry(a).gateway(a.org).org.ledger.head())) or 0)
+    s = sub.add_parser("fraud-reports", help="review the shared fraud network (accounts appear only as a keyed hash)")
+    s.add_argument("--org"); s.set_defaults(fn=cmd_fraud_reports)
+    s = sub.add_parser("withdraw-fraud-report"); s.add_argument("org"); s.add_argument("--account"); s.add_argument("--domain")
+    s.set_defaults(fn=cmd_withdraw_fraud_report)
     s = sub.add_parser("public-key"); s.add_argument("org")
     s.set_defaults(fn=lambda a: print(_registry(a).gateway(a.org).org.signer.public_pem(), end="") or 0)
     s = sub.add_parser("simulate"); s.add_argument("--seeds", type=int, default=1)

@@ -5,13 +5,20 @@ Two protections, and an honest statement of what each does:
 1. **The database refuses edits.** SQLite triggers abort any UPDATE or DELETE on the table.
    This stops mistakes and casual tampering through the application.
 2. **Every entry is chained to the one before it** (SHA-256 of the previous hash + this entry)
-   and signed with a server key (HMAC). Anyone with write access to the *file* could still
-   drop the triggers and rewrite rows, but then `verify()` fails: changing one entry breaks
-   every hash after it, and forging new hashes needs the key.
+   and signed with a server key (HMAC). Someone who can write the *file* but not read the key
+   could drop the triggers and rewrite rows, but then `verify()` fails: changing one entry
+   breaks every hash after it, and forging new hashes needs the key.
 
-What a chain can't catch on its own is someone deleting the *newest* entries. That is what
-`head()` is for: publish the latest hash somewhere the operator doesn't control (the
-customer's own email, their auditor, a timestamping service) and truncation becomes visible.
+What that does **not** protect against: someone who can read the key. By default the key is
+stored next to the ledger (`orgs/<id>/ledger.key`), so anyone with write access to the data
+folder can rewrite history, re-sign every entry, and `verify()` will still pass. Two things
+close that gap, and a deployment that relies on the log as evidence should use both:
+
+- keep the key outside the data folder (`CHECKPOINT_LEDGER_KEY_DIR`, see `tenancy.py`);
+- publish the latest hash (`head()`) somewhere the operator doesn't control (notify.json
+  `publish_head` sends it to the webhook; or the customer's email, their auditor, a
+  timestamping service) and check against it with `verify(expected_head)`. That also catches
+  deleting the newest entries, which a chain can't catch on its own.
 """
 
 from __future__ import annotations
@@ -56,6 +63,7 @@ class Ledger:
         self._lock = threading.Lock()
         self._db = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=10)
         self._db.executescript(SCHEMA)
+        self._verified: tuple[tuple[int, str], tuple[bool, str]] | None = None
 
     def _hash(self, prev: str, at: str, kind: str, request_id: str, body: str) -> tuple[str, str]:
         material = _canonical([prev, at, kind, request_id, body]).encode()
@@ -96,6 +104,18 @@ class Ledger:
     def head(self) -> dict:
         r = self._db.execute("SELECT seq, hash FROM ledger ORDER BY seq DESC LIMIT 1").fetchone()
         return {"seq": r[0], "hash": r[1]} if r else {"seq": 0, "hash": GENESIS}
+
+    def verify_cached(self) -> tuple[bool, str]:
+        """verify(), recomputed only when the head has moved: for pages that show "chain intact" on every load.
+        An edit that leaves the newest entry alone is caught by the next full verify() (CLI, /v1/ledger/verify)."""
+        head = self.head()
+        key = (head["seq"], head["hash"])
+        cached = self._verified
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        result = self.verify()
+        self._verified = (key, result)
+        return result
 
     def verify(self, expected_head: dict | None = None) -> tuple[bool, str]:
         """Recompute the whole chain. Returns (ok, explanation)."""

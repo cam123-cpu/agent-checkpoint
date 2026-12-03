@@ -31,7 +31,11 @@ def _status(gw, entry_body: dict) -> str:
                 "blocked_on_recheck": "blocked"}.get(t["status"], t["status"])
     if entry_body["returned"] == "block":
         return "blocked"
-    return "observed" if entry_body["mode"] == "shadow" else "done"
+    if entry_body["mode"] == "shadow":
+        return "observed"
+    run = gw.org.store.execution(rid)
+    return "done" if run is None or run["status"] == "executed" else {"unknown": "not confirmed"}.get(run["status"],
+                                                                                                    run["status"])
 
 
 def tickets(gw) -> list[dict]:
@@ -120,7 +124,7 @@ def overview(gw, days: int = 90) -> dict:
         for line in e["body"].get("lines", []):
             counts[line["verdict"]] += 1
             money[line["verdict"]] += line["amount_cents"]
-    ok, _ = gw.org.ledger.verify()
+    ok, _ = gw.org.ledger.verify_cached()
     return {
         "company": gw.org.name, "mode": gw.org.policy.mode, "days": days, "since": since,
         "waiting": len(gw.org.store.tickets("open")),
@@ -135,7 +139,7 @@ def overview(gw, days: int = 90) -> dict:
 
 
 def audit(gw, limit: int = 100) -> dict:
-    ok, detail = gw.org.ledger.verify()
+    ok, detail = gw.org.ledger.verify_cached()
     entries = gw.org.ledger.entries()
     kinds = Counter(e["kind"] for e in entries)
     recent = []
@@ -148,6 +152,7 @@ def audit(gw, limit: int = 100) -> dict:
             "rejected": lambda: "malformed request refused",
             "fraud_report": lambda: f"reported to fraud network by {b.get('by', '')}",
             "execution_failed": lambda: "payment rail refused the receipt",
+            "execution_unknown": lambda: "payment rail did not confirm; check with the bank before paying again",
             "payment_run_checked": lambda: (
                 f"{b.get('by', 'someone')} checked a payment file: "
                 f"{b.get('summary', {}).get('block', {}).get('count', 0)} don't pay, "

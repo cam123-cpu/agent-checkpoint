@@ -7,12 +7,18 @@
       network/intel.db, intel.key   the shared fraud network
       orgs/<org_id>/
         policy.json             the company's rules (edit this)
-        notify.json             optional: {"webhook_url": "...", "approve_url": "..."}
+        notify.json             optional: {"webhook_url": "...", "approve_url": "...",
+                                "publish_head": true, "publish_head_minutes": 60}
         books.db                vendors, POs, payments, tickets, transfers
-        ledger.db               the tamper-evident log
+        ledger.db               the hash-chained, signed log (see ledger.py for what that does and doesn't prove)
         ledger.key, data.key, signing.pem   secrets, mode 600
 
 Every company is its own folder and its own databases, so no query can cross companies.
+
+The ledger key signs the audit log. Kept next to `ledger.db`, it lets anyone who can write the
+data folder rewrite history and re-sign it. Set `CHECKPOINT_LEDGER_KEY_DIR` to a folder outside
+the data folder (another volume, a secrets mount) and each company's key lives there as
+`<org_id>.key`; a warning is printed while a key is still next to its ledger.
 """
 
 from __future__ import annotations
@@ -23,20 +29,22 @@ import json
 import os
 import re
 import secrets
+import sys
 import threading
 from dataclasses import replace
 
 from .accounts import Accounts, User
-from .gateway import Gateway, Org
+from .gateway import CheckpointError, Gateway, Org
 from .intel import Intel
 from .ledger import Ledger
 from .notify import ConsoleNotifier, WebhookNotifier
-from .policy import AgentScope, Policy
+from .policy import AgentScope, Policy, norm_person
 from .rails import SandboxRail
 from .receipts import Signer, Verifier
 from .store import Store
 
 _ORG = re.compile(r"^[a-z0-9][a-z0-9-]{1,40}$")
+LEDGER_KEY_DIR = "CHECKPOINT_LEDGER_KEY_DIR"
 
 
 def _hash(key: str) -> str:
@@ -56,6 +64,7 @@ class Registry:
         self._orgs: dict[str, Gateway] = {}
         self._intel: Intel | None = None
         self._accounts: Accounts | None = None
+        self._keys_cache: tuple[tuple, dict] | None = None  # (file stamp, keys): keys.json is read once per change
 
     # --- setup ----------------------------------------------------------------------
 
@@ -77,6 +86,7 @@ class Registry:
             return json.load(f)
 
     def _save_keys(self, keys: dict) -> None:
+        self._keys_cache = None
         tmp = self._keys_path + ".tmp"
         with open(tmp, "w") as f:
             json.dump(keys, f, indent=2)
@@ -96,7 +106,11 @@ class Registry:
             f.write((policy or Policy()).to_json())
         with open(os.path.join(d, "org.json"), "w") as f:
             json.dump({"org_id": org_id, "name": name}, f)
-        _write_secret(os.path.join(d, "ledger.key"), secrets.token_bytes(32))
+        key_dir = os.environ.get(LEDGER_KEY_DIR)
+        if key_dir:
+            os.makedirs(key_dir, exist_ok=True)
+        _write_secret(os.path.join(key_dir, f"{org_id}.key") if key_dir else os.path.join(d, "ledger.key"),
+                      secrets.token_bytes(32))
         _write_secret(os.path.join(d, "data.key"), secrets.token_bytes(32))
         Signer.generate(org_id).save(os.path.join(d, "signing.pem"))
 
@@ -128,6 +142,9 @@ class Registry:
         return self._new_key("ack", org_id, "agent", agent_id)
 
     def add_approver(self, org_id: str, email: str) -> str:
+        email = norm_person(email)
+        if not email:
+            raise ValueError("approver email is required")
         p = self.policy(org_id)
         if email not in p.approvers:
             self.save_policy(org_id, replace(p, approvers=p.approvers + (email,)))
@@ -153,6 +170,32 @@ class Registry:
             if user.email not in p.approvers:
                 self.save_policy(org_id, replace(p, approvers=p.approvers + (user.email,)))
         return user
+
+    def set_person_disabled(self, email: str, disabled: bool) -> int:
+        """Disable or re-enable someone. Disabling also takes them off the company's approvers and revokes their
+        approver API keys, so a person who has left can't approve through a key either. Returns keys revoked."""
+        email = norm_person(email)
+        accounts = self.accounts()
+        org_id = accounts.org_of(email)
+        accounts.set_disabled(email, disabled)
+        if org_id is None:
+            return 0
+        p = self.policy(org_id)
+        if not disabled:
+            user = accounts.user(email)
+            if user and user.role in ("admin", "approver") and email not in p.approvers:
+                self.save_policy(org_id, replace(p, approvers=p.approvers + (email,)))
+            return 0
+        if email in p.approvers:
+            self.save_policy(org_id, replace(p, approvers=tuple(a for a in p.approvers if a != email)))
+        with self._lock:
+            keys = self._load_keys()
+            gone = [h for h, who in keys.items()
+                    if who["org"] == org_id and who["kind"] == "approver" and norm_person(who["name"]) == email]
+            for h in gone:
+                del keys[h]
+            self._save_keys(keys)
+        return len(gone)
 
     def update_agent(self, org_id: str, agent_id: str, scope: AgentScope) -> None:
         p = self.policy(org_id)
@@ -189,15 +232,68 @@ class Registry:
     # --- use ------------------------------------------------------------------------
 
     def lookup(self, key: str) -> dict | None:
-        """Constant-time match of a presented key against the stored hashes."""
-        if not key or not os.path.exists(self._keys_path):
+        """Match a presented key's SHA-256 against the stored hashes, from an in-memory copy of keys.json that is
+        re-read whenever the file changes (a key revoked by another process stops working on its next use)."""
+        if not key:
             return None
-        h = _hash(key)
-        found = None
-        for stored, who in self._load_keys().items():
-            if hmac.compare_digest(stored, h):
-                found = who
-        return found
+        try:
+            st = os.stat(self._keys_path)
+        except OSError:
+            return None
+        stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
+        cached = self._keys_cache
+        if cached is None or cached[0] != stamp:
+            cached = (stamp, self._load_keys())
+            self._keys_cache = cached
+        who = cached[1].get(_hash(key))  # a dict lookup on a hash of the key: reveals nothing about stored keys
+        return dict(who) if who else None
+
+    def _ledger_key(self, org_id: str, org_dir: str) -> bytes:
+        """The company's ledger key: from CHECKPOINT_LEDGER_KEY_DIR if set, else (with a warning) the data folder.
+        Two different keys for one company is refused rather than guessed between."""
+        local = os.path.join(org_dir, "ledger.key")
+        key_dir = os.environ.get(LEDGER_KEY_DIR)
+        outside = os.path.join(key_dir, f"{org_id}.key") if key_dir else ""
+        if outside and os.path.exists(outside):
+            with open(outside, "rb") as f:
+                key = f.read()
+            if os.path.exists(local):
+                with open(local, "rb") as f:
+                    if not hmac.compare_digest(f.read(), key):
+                        raise ValueError(f"{org_id}: ledger.key in the data folder differs from {outside}; "
+                                         "remove the one that is not in use")
+                print(f"warning: {org_id}: a copy of the ledger key is still in the data folder ({local}); "
+                      "delete it, or anyone who can write that folder can rewrite the audit log", file=sys.stderr)
+            return key
+        if not os.path.exists(local):
+            raise ValueError(f"{org_id}: no ledger key found" + (f" at {outside}" if outside else ""))
+        print(f"warning: {org_id}: the ledger key is stored next to the ledger ({local}). Anyone who can write the "
+              f"data folder can rewrite the audit log and re-sign it. Move it to ${LEDGER_KEY_DIR}/{org_id}.key "
+              "and publish the ledger head (notify.json publish_head).", file=sys.stderr)
+        with open(local, "rb") as f:
+            return f.read()
+
+    @staticmethod
+    def _policy_watcher(path: str, gw: Gateway):
+        """A running server must follow policy.json when another process (the CLI, an editor) changes it: a limit
+        cut or a switch of mode must not wait for a restart. If the file can't be read, nothing is done."""
+        def stamp():
+            st = os.stat(path)
+            return st.st_mtime_ns, st.st_size, st.st_ino
+        seen = [stamp()]
+
+        def refresh() -> None:
+            try:
+                now = stamp()
+                if now == seen[0]:
+                    return
+                with open(path) as f:
+                    policy = Policy.from_json(f.read())
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                raise CheckpointError(503, f"The company's policy.json can't be read ({type(exc).__name__}). "
+                                           "Nothing was done; fix the file and try again.") from exc
+            gw.org.policy, seen[0] = policy, now
+        return refresh
 
     def intel(self) -> Intel:
         if self._intel is None:
@@ -207,6 +303,11 @@ class Registry:
 
     def gateway(self, org_id: str) -> Gateway:
         with self._lock:
+            gw = self._orgs.get(org_id)
+        if gw is not None:
+            gw.refresh()
+            return gw
+        with self._lock:
             if org_id in self._orgs:
                 return self._orgs[org_id]
             d = self.org_dir(org_id)
@@ -214,14 +315,14 @@ class Registry:
                 raise KeyError(org_id)
             with open(os.path.join(d, "org.json")) as f:
                 meta = json.load(f)
-            with open(os.path.join(d, "ledger.key"), "rb") as f:
-                ledger_key = f.read()
+            ledger_key = self._ledger_key(org_id, d)
             with open(os.path.join(d, "data.key"), "rb") as f:
                 data_key = f.read()
             store = Store(os.path.join(d, "books.db"), data_key)
             signer = Signer.load(os.path.join(d, "signing.pem"), org_id)
             notifier = ConsoleNotifier()
             np = os.path.join(d, "notify.json")
+            cfg = {}
             if os.path.exists(np):
                 with open(np) as f:
                     cfg = json.load(f)
@@ -233,6 +334,11 @@ class Registry:
                       signer, SandboxRail(store, Verifier(signer.public_pem())), notifier, None)
         org.intel = self.intel()
         gw = Gateway(org)
+        gw.person_disabled = self.accounts().is_disabled
+        gw.refresh = self._policy_watcher(os.path.join(self.org_dir(org_id), "policy.json"), gw)
+        if cfg.get("publish_head") and isinstance(notifier, WebhookNotifier):
+            gw.head_publisher = notifier.publish_head
+            gw.publish_head_seconds = 60 * float(cfg.get("publish_head_minutes", 60))
         with self._lock:
             self._orgs[org_id] = gw
         return gw

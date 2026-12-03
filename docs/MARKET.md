@@ -36,8 +36,8 @@ horizontal players could add a finance module. Speed and depth in finance are th
 1. **Own the path money takes.** Signed receipts the rail requires ("no receipt, no money"). An
    optional control is a feature; a required one is infrastructure.
 2. **Independence.** One referee across Salesforce, Microsoft and startup agents.
-3. **The fraud network.** A fraud account or domain seen at one customer is blocked at all of
-   them. This is the data moat; it compounds with every customer and is the one thing a
+3. **The fraud network.** A fraud account or domain seen at one customer is stopped at all of
+   them (paused on one report, blocked once two customers report it). This is the data moat; it compounds with every customer and is the one thing a
    single-company tool can't copy.
 4. **Become the evidence standard.** The ledger becomes what auditors and insurers ask for:
    premium discounts for checkpoint users would turn insurers into distribution.
