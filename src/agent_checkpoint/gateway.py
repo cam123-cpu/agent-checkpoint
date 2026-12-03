@@ -151,7 +151,7 @@ class Gateway:
                 store=org.store, policy=org.policy, now=now, intel=intel, org_id=org.org_id, actor=actor,
                 spent_today_cents=org.store.spent_on(agent_id, req.on),
                 recent_actions=org.store.activity_since(agent_id, now - timedelta(minutes=1)) - 1,
-                weights=learned_weights(org.store.tickets("approved") + org.store.tickets("rejected")),
+                weights=learned_weights(org.store.closed_ticket_findings()),
             )
             verdict, risk, findings = evaluate(req, ctx)
             mode = org.policy.mode
@@ -211,7 +211,7 @@ class Gateway:
         self.refresh()
         org, now = self.org, self.clock()
         results = []
-        weights = learned_weights(org.store.tickets("approved") + org.store.tickets("rejected"))
+        weights = learned_weights(org.store.closed_ticket_findings())
         intel = None
         if org.intel is not None:  # every account the file could pay, read before the lock
             accounts = [r.get("bank_account", "") for r in rows]
@@ -451,7 +451,7 @@ class Gateway:
             if req.action == "pay":
                 payee = vendor.bank_account if vendor else req.bank_account_on_invoice
             else:
-                originals = [p for p in store.payments(req.vendor_id, "pay") if p.invoice_key == key]
+                originals = store.payments_for_invoice(req.vendor_id, key, "pay")
                 payee = originals[0].bank_account if originals else req.bank_account
             payment = Payment(req.request_id, req.agent_id, req.vendor_id, key, req.amount_cents, norm_account(payee),
                               req.on, req.action, "observed" if shadow else "rail")

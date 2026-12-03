@@ -4,7 +4,7 @@ import json
 import sqlite3
 import threading
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime
 
 import pytest
 from test_web_security import PW, Client
@@ -347,3 +347,42 @@ def test_history_import_over_the_web(site):
     assert gw.org.store.payments("V1")[0].on == date(2026, 4, 3)
     assert as_("admin@acme.com").req("POST", "/api/web/import/history?date_order=ymd", raw=csv, ctype="text/csv")[0] == 422
     assert as_("approver@acme.com").req("POST", "/api/web/import/history", raw=csv, ctype="text/csv")[0] == 403
+
+
+def test_per_payment_checks_do_not_decrypt_every_vendor_and_ticket(site):
+    """Resilience: each payment decrypted every vendor (look-alike, shared-account checks) and every open ticket
+    (duplicate-pending check). Fingerprint columns (keyed hashes, never the account) are indexed instead."""
+    reg, gw, as_, _ = site
+    store = gw.org.store
+    for i in range(150):
+        store.upsert_vendor(Vendor(f"X{i}", f"Filler {i} Corp", f"US55500{i:04d}", (), date(2024, 1, 1)))
+    for i in range(30):
+        gw.submit_person({"request_id": f"T{i}", "action": "pay", "vendor_id": f"X{i}", "amount_cents": 20_000_00,
+                          "invoice_number": f"F-{i}", "evidence": [{"kind": "invoice", "ref": "f.pdf"}]}, "admin2@acme.com")
+    calls = []
+    real = store.crypto.decrypt
+    store.crypto.decrypt = lambda *a: calls.append(a[1]) or real(*a)
+    d = gw.submit_person({"request_id": "P1", "action": "pay", "vendor_id": "V1", "amount_cents": 900_00,
+                          "invoice_number": "N-1", "evidence": [{"kind": "invoice", "ref": "n.pdf"}]}, "admin2@acme.com")
+    assert d.verdict.value == "go"
+    assert len(calls) < 25, calls
+    raw = store.q("SELECT bank_fp FROM vendors WHERE vendor_id = 'V1'")[0][0]
+    assert raw and ACCT not in raw and ACCT[-4:] not in raw
+    assert store.vendor_using_account(ACCT.lower(), "V2").vendor_id == "V1"
+
+
+def test_fingerprint_columns_are_added_and_filled_for_existing_databases(tmp_path):
+    import secrets
+    key = secrets.token_bytes(32)
+    path = str(tmp_path / "b.db")
+    s = Store(path, key)
+    s.upsert_vendor(Vendor("V1", "A", ACCT, (), date(2024, 1, 1)))
+    s.add_ticket("T-1", {"request_id": "R1", "action": "pay", "vendor_id": "V1", "invoice_number": "INV-7"}, [], 1,
+                 datetime(2026, 1, 1), datetime(2026, 1, 4))
+    for sql in ("DROP INDEX vendors_bank", "DROP INDEX tickets_invoice", "ALTER TABLE vendors DROP COLUMN bank_fp",
+                "ALTER TABLE tickets DROP COLUMN invoice_fp"):
+        s.db.execute(sql)
+    s.db.close()
+    s = Store(path, key)
+    assert s.vendor_using_account(ACCT, "") is not None
+    assert s.open_ticket_for_invoice("V1", "7")["ticket_id"] == "T-1"

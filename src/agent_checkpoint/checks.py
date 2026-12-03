@@ -23,7 +23,7 @@ import statistics
 import time
 import unicodedata
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from difflib import SequenceMatcher
 
 from .intel import BLOCK_AT, Intel
@@ -172,9 +172,8 @@ def _accounts_in_play(req, ctx) -> list[str]:
         add(vendor.bank_account)
     if req.action == "refund":
         key = norm_invoice(req.invoice_number)
-        for payment in ctx.store.payments(req.vendor_id, "pay"):
-            if payment.invoice_key == key:
-                add(payment.bank_account)
+        for payment in ctx.store.payments_for_invoice(req.vendor_id, key, "pay"):
+            add(payment.bank_account)
     return seen
 
 
@@ -391,9 +390,8 @@ def check_duplicate(req, ctx):
     if req.action != "pay":
         return []
     key = norm_invoice(req.invoice_number)
-    prior = ctx.store.payments(req.vendor_id, "pay")
-    for p in prior:
-        if key and p.invoice_key == key:
+    for p in ctx.store.payments_for_invoice(req.vendor_id, key, "pay") if key else []:
+        if p.invoice_key == key:
             run = ctx.store.execution(p.request_id)
             if run and run["status"] in ("pending", "unknown"):
                 return [Finding("duplicate_payment", B, f"Invoice {req.invoice_number} has a payment the bank has not "
@@ -408,6 +406,8 @@ def check_duplicate(req, ctx):
     if waiting and waiting["request_id"] != req.request_id:
         return [Finding("duplicate_pending", B, f"Invoice {req.invoice_number} is already waiting for approval "
                                                 f"(ticket {waiting['ticket_id']})", 0.9)]
+    lookback = max(ctx.policy.near_duplicate_days, ctx.policy.similar_invoice_days)
+    prior = ctx.store.payments_since(req.vendor_id, req.on - timedelta(days=lookback))
     for p in prior:
         if p.amount_cents == req.amount_cents and abs((p.on - req.on).days) <= ctx.policy.near_duplicate_days:
             if p.request_id.startswith("run-L"):
@@ -455,9 +455,9 @@ def check_split(req, ctx):
     lim = ctx.policy.approval_limit_cents
     if req.action != "pay" or req.amount_cents >= lim:
         return []
-    window = [p for p in ctx.store.payments(req.vendor_id, "pay")
-              if abs((req.on - p.on).days) <= ctx.policy.split_window_days and p.amount_cents < lim]
-    total = sum(p.amount_cents for p in window) + req.amount_cents
+    window = [a for a, on in ctx.store.pay_amounts_since(req.vendor_id, req.on - timedelta(days=ctx.policy.split_window_days))
+              if abs((req.on - on).days) <= ctx.policy.split_window_days and a < lim]
+    total = sum(window) + req.amount_cents
     if window and total >= lim:
         return [Finding("split_payment", P, f"{len(window) + 1} payments to this vendor within "
                                             f"{ctx.policy.split_window_days} days, each under the approval limit, "
@@ -482,7 +482,7 @@ def check_amount_outlier(req, ctx):
     """Robust z-score on log amounts against this vendor's own history (median and MAD)."""
     if req.action != "pay":
         return []
-    hist = [p.amount_cents for p in ctx.store.payments(req.vendor_id, "pay")]
+    hist = [a for a, _ in ctx.store.pay_amounts_since(req.vendor_id, date.min)]
     if len(hist) < ctx.policy.outlier_min_history:
         return []
     logs = [math.log(a) for a in hist]
@@ -526,11 +526,11 @@ def check_lookalike_vendor(req, ctx):
     if req.action != "pay" or v is None:
         return []
     mine = _norm_name(v.name)
-    for other in ctx.store.vendors():
-        if other.vendor_id == v.vendor_id or other.created_on > v.created_on:
+    for other_id, other_name, other_created in ctx.store.vendor_names():
+        if other_id == v.vendor_id or other_created > v.created_on:
             continue  # flag the newer of the two names only
-        if SequenceMatcher(None, mine, _norm_name(other.name)).ratio() >= ctx.policy.lookalike_name_ratio:
-            return [Finding("lookalike_vendor", P, f"{v.name} looks like existing vendor {other.name}", 0.5)]
+        if SequenceMatcher(None, mine, _norm_name(other_name)).ratio() >= ctx.policy.lookalike_name_ratio:
+            return [Finding("lookalike_vendor", P, f"{v.name} looks like existing vendor {other_name}", 0.5)]
     return []
 
 
@@ -568,11 +568,11 @@ def check_refund(req, ctx):
     if req.action != "refund":
         return []
     key = norm_invoice(req.invoice_number)
-    original = [p for p in ctx.store.payments(req.vendor_id, "pay") if p.invoice_key == key]
+    original = ctx.store.payments_for_invoice(req.vendor_id, key, "pay")
     if not original:
         return [Finding("refund_no_original", B, f"No payment for invoice {req.invoice_number} to refund", 0.9)]
     paid = sum(p.amount_cents for p in original)
-    refunded = sum(p.amount_cents for p in ctx.store.payments(req.vendor_id, "refund") if p.invoice_key == key)
+    refunded = sum(p.amount_cents for p in ctx.store.payments_for_invoice(req.vendor_id, key, "refund"))
     out = []
     if refunded + req.amount_cents > paid:
         out.append(Finding("refund_exceeds", B, f"Refunds would total {money(refunded + req.amount_cents)}, more "
@@ -586,7 +586,7 @@ def check_edit(req, ctx):
     if req.action != "edit_record":
         return []
     key = norm_invoice(req.invoice_number)
-    if any(p.invoice_key == key for p in ctx.store.payments(req.vendor_id)):
+    if ctx.store.payments_for_invoice(req.vendor_id, key):
         return [Finding("edit_paid_record", B, f"Invoice {req.invoice_number} is paid; paid records are corrected "
                                                "with a credit note, not edited", 0.8)]
     return []

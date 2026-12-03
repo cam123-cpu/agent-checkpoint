@@ -124,7 +124,7 @@ def overview(gw, days: int = 90) -> dict:
         for line in e["body"].get("lines", []):
             counts[line["verdict"]] += 1
             money[line["verdict"]] += line["amount_cents"]
-    ok, _ = gw.org.ledger.verify()
+    ok, _ = gw.org.ledger.verify_cached()
     return {
         "company": gw.org.name, "mode": gw.org.policy.mode, "days": days, "since": since,
         "waiting": len(gw.org.store.tickets("open")),
@@ -139,7 +139,7 @@ def overview(gw, days: int = 90) -> dict:
 
 
 def audit(gw, limit: int = 100) -> dict:
-    ok, detail = gw.org.ledger.verify()
+    ok, detail = gw.org.ledger.verify_cached()
     entries = gw.org.ledger.entries()
     kinds = Counter(e["kind"] for e in entries)
     recent = []

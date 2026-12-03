@@ -8,7 +8,10 @@ In production the vendor master and POs are synced read-only from QuickBooks, Xe
 record; the ERP learns about them from the rail.
 
 Bank account numbers, stored requests, tickets and receipts are encrypted at rest
-(`crypto.py`); everything that reads them goes through this class.
+(`crypto.py`); everything that reads them goes through this class. So that per-payment checks
+don't decrypt every row, vendors carry a keyed fingerprint of their account (`bank_fp`) and
+tickets one of their vendor and invoice (`invoice_fp`), both indexed: HMACs with the company's
+data key, never the account number itself.
 
 `tx()` takes SQLite's write lock (`BEGIN IMMEDIATE`) for the whole check-then-record step, so
 two copies of one invoice arriving at the same moment, even from two processes, are checked
@@ -75,6 +78,7 @@ CREATE TABLE IF NOT EXISTS payments (
     via TEXT NOT NULL CHECK (via IN ('rail', 'observed', 'imported'))
 );
 CREATE INDEX IF NOT EXISTS payments_vendor ON payments (vendor_id, kind);
+CREATE INDEX IF NOT EXISTS payments_invoice ON payments (vendor_id, invoice_key);
 """
 
 
@@ -176,6 +180,29 @@ class Store:
         self.db.executescript(PAYMENTS_DDL)
         if "payee_fp" not in {r[1] for r in self.db.execute("PRAGMA table_info(tickets)")}:
             self.db.execute("ALTER TABLE tickets ADD COLUMN payee_fp TEXT NOT NULL DEFAULT ''")
+        if "invoice_fp" not in {r[1] for r in self.db.execute("PRAGMA table_info(tickets)")}:
+            self.db.execute("ALTER TABLE tickets ADD COLUMN invoice_fp TEXT NOT NULL DEFAULT ''")
+            for (tid,) in self.db.execute("SELECT ticket_id FROM tickets WHERE status = 'open'").fetchall():
+                t = self.ticket(tid)
+                self.db.execute("UPDATE tickets SET invoice_fp = ? WHERE ticket_id = ?", (self._invoice_fp(t["request"]), tid))
+        if "bank_fp" not in {r[1] for r in self.db.execute("PRAGMA table_info(vendors)")}:
+            self.db.execute("ALTER TABLE vendors ADD COLUMN bank_fp TEXT NOT NULL DEFAULT ''")
+            for v in self.vendors():
+                self.db.execute("UPDATE vendors SET bank_fp = ? WHERE vendor_id = ?",
+                                (self._bank_fp(v.bank_account), v.vendor_id))
+        self.db.execute("CREATE INDEX IF NOT EXISTS tickets_invoice ON tickets (invoice_fp, status)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS vendors_bank ON vendors (bank_fp)")
+
+    def _bank_fp(self, account: str) -> str:
+        return self.crypto.fingerprint("bank:" + norm_account(account))
+
+    def _invoice_fp(self, request: dict) -> str:
+        if request.get("action") != "pay":
+            return ""
+        return self._invoice_key_fp(request["vendor_id"], norm_invoice(request["invoice_number"]))
+
+    def _invoice_key_fp(self, vendor_id: str, invoice_key: str) -> str:
+        return self.crypto.fingerprint(f"invoice:{vendor_id}|{invoice_key}")
 
     @contextmanager
     def _locked(self):
@@ -244,12 +271,14 @@ class Store:
     # --- vendor master and POs -----------------------------------------------------------
 
     def upsert_vendor(self, v: Vendor) -> None:
-        self.q("INSERT INTO vendors VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (vendor_id) DO UPDATE SET "
+        self.q("INSERT INTO vendors (vendor_id, name, bank_account, email_domains, created_on, bank_changed_on, phone, "
+               "bank_fp) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (vendor_id) DO UPDATE SET "
                "name = excluded.name, bank_account = excluded.bank_account, email_domains = excluded.email_domains, "
-               "bank_changed_on = excluded.bank_changed_on, phone = excluded.phone",
+               "bank_changed_on = excluded.bank_changed_on, phone = excluded.phone, bank_fp = excluded.bank_fp",
                (v.vendor_id, v.name, self.crypto.encrypt(v.bank_account, f"vendors.bank:{v.vendor_id}"),
                 json.dumps([d.lower() for d in v.email_domains]),
-                v.created_on.isoformat(), v.bank_changed_on.isoformat() if v.bank_changed_on else None, v.phone))
+                v.created_on.isoformat(), v.bank_changed_on.isoformat() if v.bank_changed_on else None, v.phone,
+                self._bank_fp(v.bank_account)))
 
     def vendor(self, vendor_id: str) -> Vendor | None:
         rows = self.q("SELECT * FROM vendors WHERE vendor_id = ?", (vendor_id,))
@@ -258,10 +287,18 @@ class Store:
     def vendors(self) -> list[Vendor]:
         return [self._vendor(r) for r in self.q("SELECT * FROM vendors ORDER BY vendor_id")]
 
+    def vendor_names(self) -> list[tuple[str, str, date]]:
+        """(vendor_id, name, created_on) for every vendor, without decrypting bank details."""
+        return [(r[0], r[1], date.fromisoformat(r[2])) for r in
+                self.q("SELECT vendor_id, name, created_on FROM vendors ORDER BY vendor_id")]
+
     def vendor_using_account(self, account: str, other_than: str) -> Vendor | None:
         key = norm_account(account)
-        return next((v for v in self.vendors() if v.vendor_id != other_than and norm_account(v.bank_account) == key),
-                    None)
+        if not key:
+            return None
+        rows = self.q("SELECT * FROM vendors WHERE bank_fp = ? AND vendor_id != ? ORDER BY vendor_id",
+                      (self._bank_fp(key), other_than))
+        return next((v for v in map(self._vendor, rows) if norm_account(v.bank_account) == key), None)
 
     def note_vendor_added(self, vendor_id: str, by: str, on: date) -> None:
         """Who put a vendor (and so its bank account) on file: they can't also approve its first payments."""
@@ -275,8 +312,9 @@ class Store:
         return sorted({d for (raw,) in self.q("SELECT email_domains FROM vendors") for d in json.loads(raw)})
 
     def set_bank(self, vendor_id: str, account: str, on: date) -> None:
-        self.q("UPDATE vendors SET bank_account = ?, bank_changed_on = ? WHERE vendor_id = ?",
-               (self.crypto.encrypt(account, f"vendors.bank:{vendor_id}"), on.isoformat(), vendor_id))
+        self.q("UPDATE vendors SET bank_account = ?, bank_changed_on = ?, bank_fp = ? WHERE vendor_id = ?",
+               (self.crypto.encrypt(account, f"vendors.bank:{vendor_id}"), on.isoformat(), self._bank_fp(account),
+                vendor_id))
 
     def upsert_po(self, po: PurchaseOrder) -> None:
         self.q("INSERT INTO pos VALUES (?, ?, ?, ?) ON CONFLICT (number) DO UPDATE SET "
@@ -322,6 +360,16 @@ class Store:
             "SELECT amount_cents, on_date FROM payments WHERE vendor_id = ? AND kind = 'pay' AND on_date >= ? ORDER BY id",
             (vendor_id, since.isoformat()))]
 
+    def payments_for_invoice(self, vendor_id: str, invoice_key: str, kind: str | None = None) -> list[Payment]:
+        sql, params = f"SELECT {_PAY_COLS} FROM payments WHERE vendor_id = ? AND invoice_key = ?", [vendor_id, invoice_key]
+        if kind:
+            sql, params = sql + " AND kind = ?", params + [kind]
+        return [self._payment(r) for r in self.q(sql + " ORDER BY id", params)]
+
+    def payments_since(self, vendor_id: str, since: date, kind: str = "pay") -> list[Payment]:
+        return [self._payment(r) for r in self.q(f"SELECT {_PAY_COLS} FROM payments WHERE vendor_id = ? AND kind = ? "
+                                                 "AND on_date >= ? ORDER BY id", (vendor_id, kind, since.isoformat()))]
+
     def spent_on(self, agent_id: str, on: date) -> int:
         return self.q("SELECT COALESCE(SUM(amount_cents), 0) FROM payments WHERE agent_id = ? AND on_date = ?",
                       (agent_id, on.isoformat()))[0][0]
@@ -344,10 +392,10 @@ class Store:
     def add_ticket(self, ticket_id: str, request: dict, findings: list[dict], needed: int,
                    created_at: datetime, expires_at: datetime, payee_fp: str = "") -> None:
         self.q("INSERT INTO tickets (ticket_id, request_id, request, findings, status, needed, created_at, expires_at, "
-               "payee_fp) VALUES (?, ?, ?, ?, 'open', ?, ?, ?, ?)",
+               "payee_fp, invoice_fp) VALUES (?, ?, ?, ?, 'open', ?, ?, ?, ?, ?)",
                (ticket_id, request["request_id"], self.crypto.encrypt(json.dumps(request), f"tickets:{ticket_id}"),
                 json.dumps(findings), needed,
-                created_at.isoformat(), expires_at.isoformat(), payee_fp))
+                created_at.isoformat(), expires_at.isoformat(), payee_fp, self._invoice_fp(request)))
 
     def ticket(self, ticket_id: str) -> dict | None:
         rows = self.q("SELECT ticket_id, request_id, request, findings, status, needed, approvals, created_at, "
@@ -374,8 +422,15 @@ class Store:
         self.q("UPDATE tickets SET status = ?, approvals = ?, closed_by = ?, note = ?, fraud = ? WHERE ticket_id = ?",
                (status, json.dumps(approvals), closed_by, note, int(fraud), ticket_id))
 
+    def closed_ticket_findings(self) -> list[dict]:
+        """Status and findings of decided tickets (what learned_weights needs), without decrypting requests."""
+        return [{"status": s, "findings": json.loads(f)} for s, f in
+                self.q("SELECT status, findings FROM tickets WHERE status IN ('approved', 'rejected')")]
+
     def open_ticket_for_invoice(self, vendor_id: str, invoice_key: str) -> dict | None:
-        for t in self.tickets("open"):
+        fp = self._invoice_key_fp(vendor_id, invoice_key)
+        rows = self.q("SELECT ticket_id FROM tickets WHERE invoice_fp = ? AND status = 'open' ORDER BY created_at", (fp,))
+        for t in (self.ticket(r[0]) for r in rows):
             r = t["request"]
             if r["action"] == "pay" and r["vendor_id"] == vendor_id and norm_invoice(r["invoice_number"]) == invoice_key:
                 return t

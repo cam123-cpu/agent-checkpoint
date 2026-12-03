@@ -56,6 +56,7 @@ class Ledger:
         self._lock = threading.Lock()
         self._db = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=10)
         self._db.executescript(SCHEMA)
+        self._verified: tuple[tuple[int, str], tuple[bool, str]] | None = None
 
     def _hash(self, prev: str, at: str, kind: str, request_id: str, body: str) -> tuple[str, str]:
         material = _canonical([prev, at, kind, request_id, body]).encode()
@@ -96,6 +97,18 @@ class Ledger:
     def head(self) -> dict:
         r = self._db.execute("SELECT seq, hash FROM ledger ORDER BY seq DESC LIMIT 1").fetchone()
         return {"seq": r[0], "hash": r[1]} if r else {"seq": 0, "hash": GENESIS}
+
+    def verify_cached(self) -> tuple[bool, str]:
+        """verify(), recomputed only when the head has moved: for pages that show "chain intact" on every load.
+        An edit that leaves the newest entry alone is caught by the next full verify() (CLI, /v1/ledger/verify)."""
+        head = self.head()
+        key = (head["seq"], head["hash"])
+        cached = self._verified
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        result = self.verify()
+        self._verified = (key, result)
+        return result
 
     def verify(self, expected_head: dict | None = None) -> tuple[bool, str]:
         """Recompute the whole chain. Returns (ok, explanation)."""

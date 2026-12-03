@@ -75,3 +75,15 @@ def test_gateway_writes_every_step(gw):
     kinds = [e["kind"] for e in gw.org.ledger.entries()]
     assert kinds == ["decision", "human_decision", "executed"]
     assert gw.org.ledger.verify()[0]
+
+
+def test_verify_for_pages_is_cached_until_the_head_moves(tmp_path):
+    """Resilience: the overview and audit pages re-verified the whole chain on every load."""
+    led = fill(str(tmp_path / "l.db"))
+    calls = []
+    real = led.verify
+    led.verify = lambda *a, **k: calls.append(1) or real(*a, **k)
+    assert led.verify_cached()[0] and led.verify_cached()[0]
+    assert len(calls) == 1
+    led.append("decision", "R9", {"verdict": "go"})
+    assert led.verify_cached() == (True, "6 entries, chain intact") and len(calls) == 2
