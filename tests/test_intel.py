@@ -128,3 +128,18 @@ def test_locked_fraud_network_blocks_quickly_without_holding_the_books(tmp_path,
     assert books_free and out["seconds"] < 6
     assert out["d"].verdict is Verdict.BLOCK and "checkpoint_error" in checks(out["d"])
     assert gw.org.store.payments() == []
+
+
+def test_concurrent_lookups_on_the_shared_connection_do_not_interleave(tmp_path):
+    """Found re-running the audit's HTTP PoC: with the network read moved outside the store lock, request threads
+    shared one SQLite connection and got each other's rows (TypeError, HTTP 500). Reads are serialised now."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agent_checkpoint.intel import Intel
+    intel = Intel(str(tmp_path / "i.db"), b"k" * 32)
+    intel.report("o1", account="US123", domain="bad.example")
+
+    def look(i):
+        return intel.account_reports("US123") + intel.domain_reports("bad.example") + intel.account_reports(f"US9{i}")
+    with ThreadPoolExecutor(64) as ex:
+        assert set(ex.map(look, range(3000))) == {2}
