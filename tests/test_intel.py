@@ -2,7 +2,7 @@
 
 from datetime import date
 
-from conftest import bank_change, checks, pay, policy
+from conftest import ACCT, bank_change, checks, pay, policy
 
 from agent_checkpoint.models import Verdict
 from agent_checkpoint.sandbox import make_org
@@ -22,7 +22,36 @@ def test_rejected_as_fraud_protects_every_company(gw, intel, clock):
     gw.resolve(d.ticket_id, "cfo@acme.com", False, "vendor says they never changed banks", fraud=True)
     beta = other_company(intel, clock)
     d2 = beta.submit(bank_change(acct=FRAUD), agent_id="ap")  # from the vendor's real domain, even
-    assert d2.verdict is Verdict.BLOCK and "known_fraud" in checks(d2)
+    assert d2.verdict is Verdict.PAUSE and "known_fraud" in checks(d2)  # one company's report pauses
+    intel.report("gamma", account=FRAUD)  # a second, different company reports it too
+    d3 = beta.submit(bank_change("C2", acct=FRAUD), agent_id="ap")
+    assert d3.verdict is Verdict.BLOCK and "known_fraud" in checks(d3)
+
+
+def test_one_company_cannot_poison_the_network_against_another_companys_real_vendor(gw, intel, clock):
+    """Audit H-2 (P4): a company submits a payment carrying the victim's real vendor account and domain, then
+    reports it. The victim's normal payment to that vendor must not be blocked."""
+    from agent_checkpoint.sandbox import make_org
+    evil = make_org("evil", "Evil Co", policy(), intel=intel, clock=clock)
+    evil.org.store.upsert_vendor(Vendor("X1", "Shell Co", "US1111", ("shellco.example",), date(2024, 1, 1)))
+    evil.submit({"request_id": "P1", "action": "pay", "vendor_id": "X1", "amount_cents": 100_00, "invoice_number": "1",
+                 "bank_account_on_invoice": ACCT,
+                 "evidence": [{"kind": "invoice", "ref": "x", "sender": "billing@acmesupplies.com"}],
+                 "instructed_by": {"source": "human", "identity": "x"}}, agent_id="ap")
+    evil.report_fraud("P1", "cfo@acme.com")
+    intel.report("evil-2", account=ACCT, domain="acmesupplies.com")  # even a second company can't block it
+    d = gw.submit(pay("V-1", 1_000_00, "INV-5", po=None), agent_id="ap")
+    assert d.verdict is Verdict.PAUSE and "known_fraud" in checks(d)
+    assert all(f.verdict is not Verdict.BLOCK for f in d.findings), [f.message for f in d.findings]
+
+
+def test_fraud_reports_lapse_and_can_be_withdrawn(intel, monkeypatch):
+    import agent_checkpoint.intel as intel_mod
+    intel.report("acme", account=FRAUD, domain="evil.example")
+    assert intel.account_reports(FRAUD) == 1 and len(intel.reports("acme")) == 2
+    assert intel.withdraw("acme", domain="evil.example") == 1 and intel.domain_reports("evil.example") == 0
+    monkeypatch.setattr(intel_mod, "REPORT_DAYS", -1)  # every report is now older than the window
+    assert intel.account_reports(FRAUD) == 0 and intel.reports()[0]["lapsed"]
 
 
 def test_blocked_lookalike_domain_can_be_reported(gw, intel, clock):
@@ -47,12 +76,13 @@ def test_real_vendor_details_are_never_reported(gw, intel):
     assert intel.account_reports(gw.org.store.vendor("V1").bank_account) == 0
 
 
-def test_payment_to_a_reported_account_on_file_is_blocked_even_if_the_request_omits_it(gw, intel):
-    """The payee is the account on file. The request does not have to repeat it for the fraud list to apply."""
-    from conftest import ACCT
+def test_payment_to_a_reported_account_on_file_is_stopped_even_if_the_request_omits_it(gw, intel):
+    """The payee is the account on file. The request does not have to repeat it for the fraud list to apply.
+    Because it is on file, a report pauses it for a person (H-2) rather than blocking it outright."""
     intel.report("beta", account=ACCT)
+    intel.report("gamma", account=ACCT)
     d = gw.submit(pay(), agent_id="ap")
-    assert d.verdict is Verdict.BLOCK and "known_fraud" in checks(d)
+    assert d.verdict is Verdict.PAUSE and "known_fraud" in checks(d)
     assert gw.org.store.payments() == []
 
 

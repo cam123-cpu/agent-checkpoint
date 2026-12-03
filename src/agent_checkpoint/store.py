@@ -221,6 +221,9 @@ class Store:
         return next((v for v in self.vendors() if v.vendor_id != other_than and norm_account(v.bank_account) == key),
                     None)
 
+    def email_domains_on_file(self) -> list[str]:
+        return sorted({d for (raw,) in self.q("SELECT email_domains FROM vendors") for d in json.loads(raw)})
+
     def set_bank(self, vendor_id: str, account: str, on: date) -> None:
         self.q("UPDATE vendors SET bank_account = ?, bank_changed_on = ? WHERE vendor_id = ?",
                (self.crypto.encrypt(account, f"vendors.bank:{vendor_id}"), on.isoformat(), vendor_id))

@@ -11,6 +11,13 @@ Privacy: accounts are stored only as a keyed hash (HMAC-SHA256 with the network 
 holding anyone's bank details. Reports record which company reported, but other companies
 only ever see a count.
 
+Any company on the installation can report, and what it reports comes from a request it
+submitted, so one report must not be able to stop another company's real vendor. A report
+therefore only *pauses* unless at least two different companies made it, and an account or
+domain that is on file in the company's own vendor master is only ever paused (see
+`check_fraud_network`). Reports count for `REPORT_DAYS`, then lapse; `reports()` and
+`withdraw()` let an operator review and remove them.
+
 This is the part a single-company tool can't copy, and the main reason the product gets
 better as it grows.
 """
@@ -21,7 +28,7 @@ import hashlib
 import hmac
 import sqlite3
 import threading
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from .store import norm_account
 
@@ -31,6 +38,9 @@ CREATE TABLE IF NOT EXISTS reports (
     org_id TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY (kind, value, org_id)
 );
 """
+
+REPORT_DAYS = 365        # a report older than this no longer counts
+BLOCK_AT = 2             # reports from this many different companies block; fewer only pause
 
 
 class Intel:
@@ -55,14 +65,37 @@ class Intel:
                 self.db.execute("INSERT OR IGNORE INTO reports VALUES ('domain', ?, ?, ?)",
                                 (domain.lower().strip(), org_id, at))
 
+    @staticmethod
+    def _since() -> str:
+        return (datetime.now(UTC) - timedelta(days=REPORT_DAYS)).isoformat()
+
     def account_reports(self, account: str) -> int:
+        """How many different companies reported this account (reports that haven't lapsed)."""
         if not norm_account(account):
             return 0
-        return self.db.execute("SELECT COUNT(*) FROM reports WHERE kind = 'account' AND value = ?",
-                               (self._blind(account),)).fetchone()[0]
+        return self.db.execute("SELECT COUNT(*) FROM reports WHERE kind = 'account' AND value = ? AND at >= ?",
+                               (self._blind(account), self._since())).fetchone()[0]
 
     def domain_reports(self, domain: str) -> int:
         if not domain:
             return 0
-        return self.db.execute("SELECT COUNT(*) FROM reports WHERE kind = 'domain' AND value = ?",
-                               (domain.lower().strip(),)).fetchone()[0]
+        return self.db.execute("SELECT COUNT(*) FROM reports WHERE kind = 'domain' AND value = ? AND at >= ?",
+                               (domain.lower().strip(), self._since())).fetchone()[0]
+
+    def reports(self, org_id: str | None = None) -> list[dict]:
+        """For review: every report (accounts only as their keyed hash), newest first."""
+        sql = "SELECT kind, value, org_id, at FROM reports" + (" WHERE org_id = ?" if org_id else "") + " ORDER BY at DESC"
+        return [{"kind": k, "value": v, "org_id": o, "at": a, "lapsed": a < self._since()}
+                for k, v, o, a in self.db.execute(sql, (org_id,) if org_id else ()).fetchall()]
+
+    def withdraw(self, org_id: str, *, account: str = "", domain: str = "") -> int:
+        """Remove a company's report (a mistake, or the account was cleared). Returns how many were removed."""
+        removed = 0
+        with self._lock:
+            if account and norm_account(account):
+                removed += self.db.execute("DELETE FROM reports WHERE kind = 'account' AND value = ? AND org_id = ?",
+                                           (self._blind(account), org_id)).rowcount
+            if domain:
+                removed += self.db.execute("DELETE FROM reports WHERE kind = 'domain' AND value = ? AND org_id = ?",
+                                           (domain.lower().strip(), org_id)).rowcount
+        return removed

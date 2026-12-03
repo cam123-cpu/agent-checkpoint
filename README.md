@@ -166,7 +166,7 @@ operator points both at one network database.
 | `agent_scope`, `daily_cap`, `burst` | block / pause | Agent outside its licence, spending too fast, or stuck in a loop |
 | `provenance`, `currency` | block | No evidence, nobody who asked, wrong currency |
 | `unknown_vendor`, `lookalike_vendor`, `new_vendor`, `new_vendor_large` | block / pause | Fake, hallucinated or look-alike payees, and any payment to a vendor added in the last 30 days |
-| `known_fraud` | block | The account the money would go to, or an account or domain named in the request, reported by any company on this installation |
+| `known_fraud` | block / pause | The account the money would go to, or an account or domain named in the request, reported by other companies on this installation. Blocks when two or more companies reported it; one report pauses; an account or domain already in your own vendor list only ever pauses, so one company can't block another's real vendor. Reports lapse after a year (`fraud-reports`, `withdraw-fraud-report`) |
 | `display_name_spoof` | block | The sender's name shows one address and the message came from another |
 | `lookalike_domain`, `unknown_sender` | block / pause | Invoices and requests from domains that aren't the vendor's. A punycode name counts only when the decoded name is close |
 | `invoice_account_differs` | pause | Invoice prints a different account (redirection, prompt injection). Payment still goes to the account on file |

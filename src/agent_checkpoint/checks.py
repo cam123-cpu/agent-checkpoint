@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from difflib import SequenceMatcher
 
-from .intel import Intel
+from .intel import BLOCK_AT, Intel
 from .models import RANK, ActionRequest, Finding, Verdict, money
 from .policy import Policy
 from .store import Store, last4, norm_account, norm_invoice
@@ -172,19 +172,37 @@ def _accounts_in_play(req, ctx) -> list[str]:
 
 
 def check_fraud_network(req, ctx):
+    """Accounts and domains other companies reported. Any company can report, and what it reports came from its
+    own requests, so one report alone pauses, and something on file in our own vendor master is only paused:
+    a report must not be able to block another company's real vendor."""
     if ctx.intel is None:
         return []
     out = []
     for acct in _accounts_in_play(req, ctx):
         n = ctx.intel.account_reports(acct)
-        if n:
-            out.append(Finding("known_fraud", B, f"Account {last4(acct)} was reported as fraud by {n} "
-                                                 f"compan{'y' if n == 1 else 'ies'} on the network", 0.99))
+        if not n:
+            continue
+        said = f"Account {last4(acct)} was reported as fraud by {n} compan{'y' if n == 1 else 'ies'} on the network"
+        on_file = ctx.store.vendor_using_account(acct, other_than="")
+        if on_file:
+            out.append(Finding("known_fraud", P, f"{said}. It is the account on file for {on_file.name}: confirm with "
+                                                 "the vendor by phone, using the number on file", 0.9))
+        elif n >= BLOCK_AT:
+            out.append(Finding("known_fraud", B, said, 0.99))
+        else:
+            out.append(Finding("known_fraud", P, f"{said}. One report alone does not block", 0.8))
+    ours = set(ctx.store.email_domains_on_file()) | set(ctx.policy.internal_domains)
     for d in set(_senders(req)):
         n = ctx.intel.domain_reports(d)
-        if n:
-            out.append(Finding("known_fraud", B, f"Requests from {d} were reported as fraud by {n} "
-                                                 f"compan{'y' if n == 1 else 'ies'} on the network", 0.97))
+        if not n:
+            continue
+        said = f"Requests from {d} were reported as fraud by {n} compan{'y' if n == 1 else 'ies'} on the network"
+        if _domain_known(d, ours):
+            out.append(Finding("known_fraud", P, f"{said}. It is a domain in your own vendor list", 0.8))
+        elif n >= BLOCK_AT:
+            out.append(Finding("known_fraud", B, said, 0.97))
+        else:
+            out.append(Finding("known_fraud", P, f"{said}. One report alone does not block", 0.8))
     return out
 
 
