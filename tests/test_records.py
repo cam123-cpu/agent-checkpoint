@@ -326,7 +326,10 @@ def test_people_managed_in_the_app(site):
     assert Client("127.0.0.1", port).login("new.person@acme.com", r["temporary_password"])[0] == 401
     assert admin.req("POST", "/api/web/people/admin%40beta.com/disable", {})[0] == 404       # other company
     assert admin.req("POST", "/api/web/people/admin%40acme.com/disable", {})[0] == 422       # yourself
-    assert admin.req("POST", "/api/web/people", {"email": "admin@beta.com", "role": "admin"})[0] == 409
+    # Audit L-4: an email taken by another company gets the same answer as a malformed one (no enumeration).
+    taken = admin.req("POST", "/api/web/people", {"email": "admin@beta.com", "role": "admin"})
+    malformed = admin.req("POST", "/api/web/people", {"email": "not-an-email", "role": "admin"})
+    assert taken[0] == malformed[0] == 422 and taken[1] == malformed[1]
     assert admin.req("POST", "/api/web/people", {"email": "x@acme.com", "role": "owner"})[0] == 422
     assert as_("approver@acme.com").req("POST", "/api/web/people", {"email": "y@acme.com", "role": "admin"})[0] == 403
 

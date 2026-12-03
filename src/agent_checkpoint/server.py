@@ -735,7 +735,12 @@ def make_server(registry: Registry, host: str = "127.0.0.1", port: int = 8077, c
                 if b.get("role") not in ("admin", "approver", "auditor"):
                     raise HTTPError(422, "Role must be admin, approver or auditor.")
                 password = secrets.token_urlsafe(15)
-                registry.add_user(user.org_id, str(b.get("email", "")), b["role"], password)
+                try:
+                    registry.add_user(user.org_id, str(b.get("email", "")), b["role"], password)
+                except AuthError as exc:
+                    # Emails are unique across every company on the installation. Saying "already has an account"
+                    # would tell an admin of one company who works at another; one answer for every refusal.
+                    raise HTTPError(422, "That email address can't be added. Check it, or use a different one.") from exc
                 gw.org.ledger.append("records", "-", {"by": user.email, "event": "person added",
                                                       "person": str(b.get("email", "")).lower(), "role": b["role"]})
                 return self._json(200, {"email": str(b["email"]).strip().lower(), "temporary_password": password})
