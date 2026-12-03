@@ -158,6 +158,9 @@ def test_concurrent_copies_of_one_invoice_pay_once(gw):
     pay(amount=-5), pay(amount=1.5), pay(action="wire_everything"),
     {**pay(), "agent_id": "someone-else"}, {**pay(), "on": "2020-01-01"}, {**pay(), "bank_account": "GB00EVIL"},
     {**pay(), "amount": "12.345"},
+    # Audit L-1 (P6): a non-finite amount crashed with OverflowError and left no rejected entry.
+    {**{k: v for k, v in pay().items() if k != "amount_cents"}, "amount": float("inf")},
+    {**{k: v for k, v in pay().items() if k != "amount_cents"}, "amount": float("nan")},
 ])
 def test_malformed_requests_refused_and_logged(gw, bad):
     with pytest.raises(CheckpointError) as e:

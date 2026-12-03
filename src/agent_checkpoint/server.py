@@ -141,6 +141,10 @@ class HTTPError(Exception):
         self.status, self.headers = status, headers or {}
 
 
+def _no_constant(name: str):
+    raise ValueError(f"{name} is not a number JSON allows")  # Infinity, -Infinity, NaN
+
+
 def _static(name: str) -> bytes:
     return resources.files("agent_checkpoint").joinpath("web", name).read_bytes()
 
@@ -235,8 +239,8 @@ def make_server(registry: Registry, host: str = "127.0.0.1", port: int = 8077, c
 
         def _body(self, allowed: set[str] | None = None) -> dict:
             try:
-                body = json.loads(self._read(MAX_JSON) or b"{}")
-            except (json.JSONDecodeError, UnicodeDecodeError, RecursionError) as exc:
+                body = json.loads(self._read(MAX_JSON) or b"{}", parse_constant=_no_constant)
+            except (json.JSONDecodeError, UnicodeDecodeError, RecursionError, ValueError) as exc:
                 raise HTTPError(400, "body is not JSON") from exc
             if not isinstance(body, dict):
                 raise HTTPError(400, "body must be a JSON object")

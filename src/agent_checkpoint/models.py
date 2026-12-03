@@ -60,6 +60,8 @@ def parse_amount(value) -> int:
         d = Decimal(s)
     else:
         raise ValueError("amount must be a number or a decimal string")
+    if not d.is_finite():
+        raise ValueError("amount must be a finite number")
     try:
         cents = d * 100
     except InvalidOperation as exc:  # pragma: no cover

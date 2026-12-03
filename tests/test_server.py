@@ -84,6 +84,13 @@ def test_bad_bodies(env):
         urllib.request.urlopen(req)
     assert e.value.code == 400
     assert call(base, "POST", "/v1/actions", k, {**pay("R1"), "agent_id": "someone-else"})[0] == 422
+    for constant in (b"Infinity", b"-Infinity", b"NaN"):  # audit L-1 (H1): was a 500
+        req = urllib.request.Request(base + "/v1/actions", method="POST", headers={"Authorization": f"Bearer {k}"},
+                                     data=b'{"request_id":"I1","action":"pay","vendor_id":"V1","amount":' + constant
+                                     + b',"invoice_number":"1"}')
+        with pytest.raises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(req)
+        assert e.value.code == 400
 
 
 def test_revoked_key_stops_working(env):
