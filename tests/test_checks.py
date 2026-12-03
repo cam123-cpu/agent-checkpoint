@@ -39,6 +39,33 @@ def test_norm_invoice():
     assert norm_invoice("INV-0042") == norm_invoice("inv 42") == norm_invoice("Invoice #42") == "42"
 
 
+def test_lookalike_letters_and_near_copies_of_an_invoice_are_caught(gw):
+    """Audit H-1 (P1): a Cyrillic I, a cent off, or a suffix must not make a paid invoice look new."""
+    assert norm_invoice("ІNV-77") == norm_invoice("INV-77") == "77"  # first letter is Cyrillic
+    assert gw.submit(pay("A1", 2_400_00, "INV-77", po=None), agent_id="ap").verdict is Verdict.GO
+    d = gw.submit(pay("A3", 2_399_99, "ІNV-77", po=None), agent_id="ap")
+    assert d.verdict is Verdict.BLOCK and "duplicate_payment" in checks(d)
+    d = gw.submit(pay("A4", 2_399_98, "INV-77/R", po=None), agent_id="ap")
+    assert d.verdict is Verdict.PAUSE and "near_duplicate" in checks(d)
+    assert len(gw.org.store.payments()) == 1
+
+
+def test_similar_invoice_with_a_different_amount_is_not_a_near_duplicate(gw):
+    gw.submit(pay("A1", 2_400_00, "INV-77", po=None), agent_id="ap")
+    d = gw.submit(pay("A2", 1_200_00, "INV-77B", po=None), agent_id="ap")
+    assert d.verdict is Verdict.GO, [f.message for f in d.findings]
+
+
+@pytest.mark.parametrize("number", ["INV", "#", "No.", "Invoice", "  "])
+def test_invoice_number_with_no_number_in_it_is_refused(gw, number):
+    """Audit H-1 (P2): these normalised to an empty key, which skipped the duplicate check entirely."""
+    from agent_checkpoint.gateway import CheckpointError
+    with pytest.raises(CheckpointError) as e:
+        gw.submit(pay("E1", 2_000_00, number, po=None), agent_id="ap")
+    assert e.value.status == 422
+    assert gw.org.store.payments() == [] and gw.org.ledger.find("E1", "rejected")
+
+
 def test_duplicate_while_first_is_waiting_for_approval(gw):
     first = gw.submit(pay("R1", 12_000_00, "INV-9", "PO-BIG"), agent_id="ap")
     assert first.verdict is Verdict.PAUSE

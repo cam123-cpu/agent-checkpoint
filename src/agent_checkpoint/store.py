@@ -76,9 +76,19 @@ def _fold(text: str) -> str:
     return "".join(str(unicodedata.decimal(ch)) if ch.isdecimal() else ch for ch in s)
 
 
+# Capital letters from other scripts that print like Latin ones. Folded before anything is dropped,
+# so a Cyrillic "І" in "ІNV-77" can't survive as a different key from "INV-77".
+_INVOICE_CONFUSABLES = str.maketrans({
+    "А": "A", "В": "B", "Е": "E", "К": "K", "М": "M", "Н": "H", "О": "O", "Р": "P", "С": "C", "Т": "T",
+    "Х": "X", "У": "Y", "І": "I", "Ј": "J", "Ѕ": "S", "Ԁ": "D", "Ӏ": "I",
+    "Α": "A", "Β": "B", "Ε": "E", "Ζ": "Z", "Η": "H", "Ι": "I", "Κ": "K", "Μ": "M", "Ν": "N", "Ο": "O",
+    "Ρ": "P", "Τ": "T", "Υ": "Y", "Χ": "X",
+})
+
+
 def norm_invoice(number: str) -> str:
-    """INV-0042, inv 42, Invoice #42, ＩＮＶ－４２ → 42. The same invoice arriving twice must match."""
-    s = re.sub(r"[^0-9A-Za-z]", "", _fold(number)).upper()
+    """INV-0042, inv 42, Invoice #42, ＩＮＶ－４２, ІNV-42 (Cyrillic І) → 42. The same invoice arriving twice must match."""
+    s = re.sub(r"[^0-9A-Z]", "", _fold(number).upper().translate(_INVOICE_CONFUSABLES))
     s = re.sub(r"^(INVOICE|INV|NO|NR)+", "", s)
     return s.lstrip("0") or s
 

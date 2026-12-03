@@ -21,6 +21,8 @@ from datetime import date
 from decimal import Decimal, InvalidOperation
 from enum import Enum
 
+from .store import norm_invoice
+
 
 class Verdict(str, Enum):
     GO = "go"
@@ -151,6 +153,9 @@ class ActionRequest:
             raise ValueError("bank_account_on_invoice is only for payments")
         if action in ("pay", "refund", "edit_record") and not str(d.get("invoice_number", "")).strip():
             raise ValueError(f"{action} needs invoice_number")
+        if action in ("pay", "refund", "edit_record") and not norm_invoice(str(d.get("invoice_number", ""))[:64]):
+            # "INV", "#" or "No." alone would match no earlier payment, so the duplicate check could never fire.
+            raise ValueError("invoice_number must include the invoice's own number, not just 'INV' or '#'")
 
         evidence = []
         raw_ev = d.get("evidence", []) or []

@@ -338,7 +338,27 @@ def check_duplicate(req, ctx):
                                                      "payment run, under a different invoice number", 0.5)]
             return [Finding("near_duplicate", P, f"Same amount paid to this vendor {abs((p.on - req.on).days)} days "
                                                  "earlier under a different invoice number", 0.5)]
+    for p in prior:
+        close_amount = abs(p.amount_cents - req.amount_cents) <= max(p.amount_cents, req.amount_cents) // 100
+        if (close_amount and _similar_invoice(key, p.invoice_key)
+                and abs((p.on - req.on).days) <= ctx.policy.similar_invoice_days):
+            where = (f"on line {p.request_id[5:]} of this payment run" if p.request_id.startswith("run-L")
+                     else f"on {p.on.isoformat()}")
+            return [Finding("near_duplicate", P, f"Invoice {req.invoice_number} looks like invoice key {p.invoice_key}, "
+                                                 f"paid {where} for {money(p.amount_cents)}: nearly the same number "
+                                                 "and amount", 0.6)]
     return []
+
+
+def _similar_invoice(a: str, b: str) -> bool:
+    """77 and 77R, A-77 and 77-B: the same invoice's digits with letters added or dropped."""
+    if not a or not b or a == b:
+        return False
+    da, db = re.sub(r"\D", "", a), re.sub(r"\D", "", b)
+    if da and da == db:
+        return True
+    short, long_ = sorted((a, b), key=len)
+    return len(short) >= 3 and short in long_
 
 
 def check_approval_limit(req, ctx):

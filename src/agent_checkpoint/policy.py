@@ -34,6 +34,7 @@ class Policy:
     po_tolerance: float = 0.02
     require_po_above_cents: int = 2_500_00
     near_duplicate_days: int = 10
+    similar_invoice_days: int = 90             # nearly the same invoice number and amount (within 1%): pause
     split_window_days: int = 3
     outlier_z: float = 4.0
     outlier_min_history: int = 8
