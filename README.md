@@ -126,13 +126,14 @@ a paid invoice, and a payment to a vendor that doesn't exist.
 |---|---|---|
 | Incidents stopped | 113 / 120 | 113 / 120 |
 | Over-limit / bank-change actions sent to a human | 68 / 68 | 68 / 68 |
-| Clean actions interrupted | 6 / 536 (1.1%)\* | **1 / 536 (0.2%)** |
+| Clean actions interrupted | 9 / 536 (1.7%)\* | **3 / 536 (0.6%)** |
 | Money lost to incidents | $1,378,500 (it only watches) | $45,900 |
 | Slowest decision | < 2 ms | < 2 ms |
 
 \*Shadow still tells the agent to proceed. A block is recorded and is not written into the books:
-not the vendor's account, not the payment, and not the purchase order. Those 6 clean interruptions
-are splits that look like a normal second bill.
+not the vendor's account, not the payment, and not the purchase order. Those clean interruptions
+are splits that look like a normal second bill (the 30-day split check, added after a security
+audit, accounts for the rise from 1 to 3 in enforce mode).
 
 **The 7 misses are honest misses.** Six are the *first* half of a split payment, which looks
 normal on its own (the second half is always caught). One is a 3x amount at a vendor whose

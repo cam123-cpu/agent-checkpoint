@@ -17,7 +17,7 @@ This code decides whether money moves. Read this before changing anything.
    ```
 4. **Report the simulation numbers** in the pull request if you touched `checks.py`, `gateway.py`,
    `importers.py` or `simulate.py`. Baseline (enforce mode, 10 seeds): 113/120 incidents stopped,
-   1/536 clean actions interrupted (0.2%), 68/68 holds paused.
+   3/536 clean actions interrupted (0.6%), 68/68 holds paused.
 
 ## Invariants: never weaken these (each is guarded by a test)
 
