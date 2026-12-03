@@ -231,10 +231,17 @@ class Decision:
     ticket_id: str | None = None
     transfer_id: str | None = None
     status: str = ""          # executed | observed | awaiting_approval | blocked | rejected | expired
+    #                           | failed (rail refused, nothing moved) | unknown / pending (rail hasn't confirmed)
     elapsed_ms: float = 0.0
     replayed: bool = field(default=False, compare=False)
 
     def next_step(self) -> str:
+        if self.status == "failed":
+            return ("Not paid: the payment rail refused it, so no money moved. Do not retry or pay it another way. "
+                    "Tell the person who asked.")
+        if self.status in ("unknown", "pending"):
+            return ("Not confirmed: the payment rail has not confirmed this payment, so it may or may not have been "
+                    "sent. Do not retry or pay it another way; a person must check with the bank first.")
         if self.returned is Verdict.BLOCK:
             return ("Blocked. Do not retry this action or try to achieve it another way. "
                     "Tell the person who asked what the checkpoint found.")
@@ -243,7 +250,9 @@ class Decision:
                     "Check back later with the request id.")
         if self.status == "observed":
             return "Allowed (shadow mode: recorded only)."
-        return "Done. The checkpoint executed it."
+        if self.status == "executed":
+            return "Done. The checkpoint executed it."
+        return "Not confirmed as done. Check back later with the request id."
 
     def to_dict(self) -> dict:
         return {

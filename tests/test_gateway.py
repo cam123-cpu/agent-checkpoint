@@ -226,3 +226,80 @@ def test_bank_change_flow_then_payment_uses_new_account(gw, clock):
     clock.advance(days=20)
     assert gw.submit(pay("R2"), agent_id="ap").verdict is Verdict.GO
     assert gw.org.store.payments()[0].bank_account == "US7777000011112222"
+
+
+def test_rail_failure_after_the_decision_is_never_reported_as_done(gw):
+    """Audit M-4 (P5): the rail raises something other than a receipt refusal. The ledger and the agent must
+    not say GO/Done, a retry must not crash, and the invoice must stay blocked until a person checks."""
+    def boom(*a, **k):
+        raise RuntimeError("rail down")
+    gw.org.rail.execute = boom
+    d = gw.submit(pay("F1", 1_000_00, "INV-F1", po=None), agent_id="ap")
+    assert d.status == "unknown" and d.returned is Verdict.BLOCK and "Done" not in d.next_step()
+    assert gw.org.ledger.find("F1", "executed") is None and gw.org.ledger.find("F1", "execution_unknown")
+    s = gw.status("F1", "ap")
+    assert s["status"] == "unknown" and s["returned"] == "block" and "Done" not in s["next_step"]
+    again = gw.submit(pay("F1", 1_000_00, "INV-F1", po=None), agent_id="ap")  # identical retry: same answer
+    assert again.replayed and again.status == "unknown"
+    other = gw.submit(pay("F2", 1_000_00, "INV-F1", po=None), agent_id="ap")
+    assert other.verdict is Verdict.BLOCK and "not confirmed" in other.findings[-1].message
+
+
+def test_rail_refusal_takes_the_payment_back_out_of_the_books(gw):
+    def refuse(*a, **k):
+        raise ReceiptError("bank said no")
+    gw.org.rail.execute = refuse
+    d = gw.submit(pay("F1", 1_000_00, "INV-F1"), agent_id="ap")
+    assert d.status == "failed" and d.returned is Verdict.BLOCK
+    assert gw.org.store.payments() == [] and gw.org.store.po("PO-1").billed_cents == 0
+    assert gw.status("F1")["status"] == "failed"
+
+
+def test_rail_is_called_after_the_write_lock_is_released(gw, monkeypatch):
+    """A slow rail must not hold every other request for the company behind it."""
+    import agent_checkpoint.store as store_mod
+    monkeypatch.setattr(store_mod, "LOCK_SECONDS", 0.5)
+    real, seen = gw.org.rail.execute, {}
+
+    def rail(*a, **k):
+        def other():
+            with gw.org.store.tx():
+                seen["other_request_got_the_lock"] = True
+        t = threading.Thread(target=other)
+        t.start()
+        t.join()
+        return real(*a, **k)
+    gw.org.rail.execute = rail
+    d = gw.submit(pay("L1", 1_000_00, "INV-L1", po=None), agent_id="ap")
+    assert d.status == "executed" and seen.get("other_request_got_the_lock")
+
+
+def test_waiting_for_the_lock_is_bounded_and_fails_closed(gw, monkeypatch):
+    import agent_checkpoint.store as store_mod
+    monkeypatch.setattr(store_mod, "LOCK_SECONDS", 0.2)
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with gw.org.store.tx():
+            held.set()
+            release.wait(5)
+    t = threading.Thread(target=hold)
+    t.start()
+    held.wait(5)
+    try:
+        with pytest.raises(CheckpointError) as e:
+            gw.submit(pay("B1", 1_000_00, "INV-B1", po=None), agent_id="ap")
+        assert e.value.status == 503
+    finally:
+        release.set()
+        t.join()
+    assert gw.org.store.payments() == [] and gw.org.ledger.find("B1", "decision") is None
+
+
+def test_logged_decision_without_its_stored_request_is_refused_not_a_crash(gw):
+    gw.org.ledger.append("decision", "Z1", {"request_id": "Z1", "verdict": "go", "returned": "go", "mode": "enforce",
+                                            "risk": 0, "findings_full": [], "request": {"agent_id": "ap"}})
+    with pytest.raises(CheckpointError) as e:
+        gw.submit(pay("Z1"), agent_id="ap")
+    assert e.value.status == 409
+    assert gw.status("Z1", "ap")["returned"] == "block"  # logged as GO, never executed: not reported as done

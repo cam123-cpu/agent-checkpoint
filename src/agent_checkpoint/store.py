@@ -10,9 +10,15 @@ record; the ERP learns about them from the rail.
 Bank account numbers, stored requests, tickets and receipts are encrypted at rest
 (`crypto.py`); everything that reads them goes through this class.
 
-`tx()` takes SQLite's write lock (`BEGIN IMMEDIATE`) for the whole check-then-execute step, so
+`tx()` takes SQLite's write lock (`BEGIN IMMEDIATE`) for the whole check-then-record step, so
 two copies of one invoice arriving at the same moment, even from two processes, are checked
-one after the other and the second sees the first.
+one after the other and the second sees the first. The payment rail is called *after* that
+lock is released: the payment is first written to the books with an `executions` row marked
+`pending` (so a copy arriving meanwhile is a duplicate), and the row is then marked
+`executed`, `failed` (the rail refused; the payment is taken out of the books) or `unknown`
+(the rail didn't answer; the payment stays in the books, so the invoice can't be paid again
+until a person checks with the bank). Waiting for the lock is bounded (`LOCK_SECONDS`); past
+that, `StoreBusy` is raised and nothing is done.
 """
 
 from __future__ import annotations
@@ -49,6 +55,10 @@ CREATE TABLE IF NOT EXISTS tickets (
 CREATE TABLE IF NOT EXISTS transfers (
     receipt_id TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, receipt TEXT NOT NULL, executed_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS executions (
+    request_id TEXT PRIMARY KEY, receipt_id TEXT NOT NULL, at TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL CHECK (status IN ('pending', 'executed', 'failed', 'unknown'))
+);
 CREATE TABLE IF NOT EXISTS activity (agent_id TEXT NOT NULL, at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS requests (request_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, body TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS activity_agent ON activity (agent_id, at);
@@ -64,6 +74,16 @@ CREATE TABLE IF NOT EXISTS payments (
 );
 CREATE INDEX IF NOT EXISTS payments_vendor ON payments (vendor_id, kind);
 """
+
+
+LOCK_SECONDS = 10.0  # longest a request waits for another one's write; then it fails, having done nothing
+
+
+class StoreBusy(Exception):
+    status = 503
+
+    def __init__(self):
+        super().__init__("The checkpoint is busy and did nothing. Try again shortly with the same request id.")
 
 
 def norm_account(acct: str) -> str:
@@ -156,8 +176,17 @@ class Store:
             self.db.execute("ALTER TABLE tickets ADD COLUMN payee_fp TEXT NOT NULL DEFAULT ''")
 
     @contextmanager
+    def _locked(self):
+        if not self._lock.acquire(timeout=LOCK_SECONDS):
+            raise StoreBusy()
+        try:
+            yield
+        finally:
+            self._lock.release()
+
+    @contextmanager
     def tx(self):
-        with self._lock:
+        with self._locked():
             outer = self._depth == 0
             if outer:
                 self.db.execute("BEGIN IMMEDIATE")
@@ -176,7 +205,7 @@ class Store:
     @contextmanager
     def scratch(self):
         """A transaction that is always rolled back: for 'what would happen if' checks, like a payment run."""
-        with self._lock:
+        with self._locked():
             if self._depth:
                 raise RuntimeError("scratch() can't run inside another transaction")
             self.db.execute("BEGIN IMMEDIATE")
@@ -188,7 +217,7 @@ class Store:
                 self.db.execute("ROLLBACK")
 
     def q(self, sql: str, params=()) -> list[tuple]:
-        with self._lock:
+        with self._locked():
             return self.db.execute(sql, params).fetchall()
 
     def _vendor(self, r) -> Vendor:
@@ -250,6 +279,13 @@ class Store:
         if inserted and p.kind == "pay" and po_number:
             self.q("UPDATE pos SET billed_cents = billed_cents + ? WHERE number = ?", (p.amount_cents, po_number))
         return inserted
+
+    def remove_payment(self, request_id: str, po_number: str = "") -> None:
+        """Undo record_payment for a payment the rail refused (so nothing moved)."""
+        rows = self.q("SELECT amount_cents, kind FROM payments WHERE request_id = ?", (request_id,))
+        self.q("DELETE FROM payments WHERE request_id = ?", (request_id,))
+        if rows and rows[0][1] == "pay" and po_number:
+            self.q("UPDATE pos SET billed_cents = billed_cents - ? WHERE number = ?", (rows[0][0], po_number))
 
     def payments(self, vendor_id: str | None = None, kind: str | None = None) -> list[Payment]:
         sql, params = f"SELECT {_PAY_COLS} FROM payments WHERE 1 = 1", []
@@ -332,6 +368,17 @@ class Store:
     def transfer_for(self, request_id: str) -> str | None:
         rows = self.q("SELECT receipt_id FROM transfers WHERE request_id = ?", (request_id,))
         return rows[0][0] if rows else None
+
+    def start_execution(self, request_id: str, receipt_id: str, at: datetime) -> None:
+        self.q("INSERT INTO executions (request_id, receipt_id, at, status) VALUES (?, ?, ?, 'pending')",
+               (request_id, receipt_id, at.isoformat()))
+
+    def finish_execution(self, request_id: str, status: str, detail: str = "") -> None:
+        self.q("UPDATE executions SET status = ?, detail = ? WHERE request_id = ?", (status, detail[:200], request_id))
+
+    def execution(self, request_id: str) -> dict | None:
+        rows = self.q("SELECT receipt_id, status, at, detail FROM executions WHERE request_id = ?", (request_id,))
+        return {"receipt_id": rows[0][0], "status": rows[0][1], "at": rows[0][2], "detail": rows[0][3]} if rows else None
 
     def save_request(self, request: dict) -> None:
         rid = request["request_id"]

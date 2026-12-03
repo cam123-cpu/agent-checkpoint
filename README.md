@@ -151,7 +151,7 @@ operator points both at one network database.
 |---|---|
 | `models.py` | The request: what, why, who. Validated strictly. Agents can't set the payee, the date or their own identity. Money is integer cents |
 | `checks.py` | 19 pure checks. Strictest verdict wins; noisy-OR risk; **fails closed** if a check errors; learning from approvals changes ranking, never verdicts |
-| `gateway.py` | `submit` / `resolve`. Shadow vs enforce, tickets, two-person approval, expiry, a **re-check at approval time**, idempotent retries, serialized check-then-execute |
+| `gateway.py` | `submit` / `resolve`. Shadow vs enforce, tickets, two-person approval, expiry, a **re-check at approval time**, idempotent retries, serialized check-then-record, rail called outside the lock |
 | `receipts.py` · `rails.py` | Ed25519-signed, 10-minute, single-use receipts. The rail pays only what a receipt says, to the account it names. Partners can verify with the public key |
 | `ledger.py` | Append-only, hash-chained, HMAC-signed log; publish `head` to make truncation detectable |
 | `intel.py` | Shared fraud network: blind-indexed accounts and domains reported by any company |

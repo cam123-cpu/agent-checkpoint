@@ -21,9 +21,10 @@ sequenceDiagram
     C-->>G: verdict + findings + risk
     G->>L: decision (request, verdict, reasons)
     alt go (enforce)
+        G->>G: payment held in the books as pending, then unlock
         G->>R: Ed25519 receipt: payee from vendor master, amount, 10-min expiry
         R->>R: verify signature, expiry, single use, contents match
-        G->>L: executed (transfer id)
+        G->>L: executed (transfer id), or execution_failed / execution_unknown
     else pause
         G->>H: "Agent wants to pay $48,000 to X. Bank account changed 2 days ago. Approve?"
         H->>G: approve (2 people above the dual limit; phone callback for bank changes)
@@ -44,7 +45,7 @@ sequenceDiagram
 |---|---|
 | Payee always from the vendor master | Removes the whole class of "agent was talked into a new account". The agent can only *report* what the invoice says |
 | Agent identity from its key; date from the checkpoint's clock | An agent can't impersonate another agent or backdate past the "recent bank change" window |
-| Check-then-execute inside one `BEGIN IMMEDIATE` | Two copies of an invoice at the same instant, even from two processes, are checked in turn. Tested with 8 threads |
+| Check-then-record inside one `BEGIN IMMEDIATE`; the rail is called after it | Two copies of an invoice at the same instant, even from two processes, are checked in turn (tested with 8 threads). The payment is written to the books as `pending` before the lock is released, so a copy arriving while the rail works is a duplicate, and a slow rail doesn't hold up every other request. A rail error other than a refusal leaves the payment `unknown`: still in the books, never reported as done |
 | Re-check when the last approval arrives | Tickets wait hours; the world changes. Something that now blocks wins |
 | Fail closed everywhere | A check that errors blocks; unanswered tickets expire; an unreachable checkpoint means "nothing was done" |
 | Learning changes ranking only | Approvers' decisions re-weight the queue (Laplace-smoothed, as in the detector) but can never turn a pause into a go. Feedback can't train the control away |
@@ -56,9 +57,10 @@ sequenceDiagram
 ## Data
 
 Per company (`orgs/<id>/books.db`): `vendors`, `pos`, `payments` (via `rail` or `observed`),
-`tickets` (approvals, expiry, fraud flag), `transfers` (one row per receipt, unique), `activity`
-(for loop detection). `ledger.db`: append-only, chained, signed entries of kind `decision`,
-`human_decision`, `executed`, `execution_failed`, `rejected`, `fraud_report`.
+`tickets` (approvals, expiry, fraud flag), `transfers` (one row per receipt, unique), `executions`
+(`pending`, `executed`, `failed` or `unknown` for each rail call), `activity` (for loop detection).
+`ledger.db`: append-only, chained, signed entries of kind `decision`, `human_decision`, `executed`,
+`execution_failed`, `execution_unknown`, `rejected`, `fraud_report`.
 
 Shared (`network/intel.db`): `reports(kind, value, org_id)`, where `value` is a blind index for
 accounts and the domain itself for domains.

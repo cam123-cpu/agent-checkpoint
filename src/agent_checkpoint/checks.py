@@ -340,6 +340,11 @@ def check_duplicate(req, ctx):
     prior = ctx.store.payments(req.vendor_id, "pay")
     for p in prior:
         if key and p.invoice_key == key:
+            run = ctx.store.execution(p.request_id)
+            if run and run["status"] in ("pending", "unknown"):
+                return [Finding("duplicate_payment", B, f"Invoice {req.invoice_number} has a payment the bank has not "
+                                                        f"confirmed yet (request {p.request_id}). Check with the bank "
+                                                        "before paying it again", 0.95)]
             if p.request_id.startswith("run-L"):
                 return [Finding("duplicate_payment", B, f"Invoice {req.invoice_number} is also on line "
                                                         f"{p.request_id[5:]} of this payment run", 0.95)]

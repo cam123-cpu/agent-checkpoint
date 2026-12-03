@@ -52,7 +52,7 @@ from .models import ACTIONS, parse_amount
 from .oidc import OIDC, SSOConfig, SSOError, new_flow
 from .policy import AgentScope
 from .report import shadow_report
-from .store import PurchaseOrder, Vendor
+from .store import PurchaseOrder, StoreBusy, Vendor
 from .tenancy import Registry
 
 MAX_JSON = 256 * 1024
@@ -738,7 +738,7 @@ def make_server(registry: Registry, host: str = "127.0.0.1", port: int = 8077, c
                 self._route()
             except HTTPError as exc:
                 self._json(exc.status, {"error": str(exc)}, exc.headers)
-            except (CheckpointError, AuthError) as exc:
+            except (CheckpointError, AuthError, StoreBusy) as exc:
                 self._json(exc.status, {"error": str(exc)})
             except Exception:  # never leak internals
                 self._json(500, {"error": "Something went wrong on the server. Nothing was changed."})
