@@ -294,6 +294,10 @@ class Gateway:
                 raise CheckpointError(403, f"{approver} is not an approver for {org.name}")
             if req.instructed_by and norm_person(req.instructed_by.identity) == approver:
                 raise CheckpointError(403, "the person who asked for an action can't approve it")
+            added = org.store.vendor_added_by(req.vendor_id) if req.action in ("pay", "refund") else None
+            if added and added[0] == approver and (now.date() - added[1]).days <= org.policy.new_vendor_days:
+                raise CheckpointError(403, "you added this vendor and its bank account; for its first "
+                                           f"{org.policy.new_vendor_days} days another approver must approve payments to it")
             if now > datetime.fromisoformat(t["expires_at"]):
                 org.store.update_ticket(ticket_id, status="expired", approvals=t["approvals"])
                 org.ledger.append("human_decision", req.request_id, {"ticket_id": ticket_id, "status": "expired"})

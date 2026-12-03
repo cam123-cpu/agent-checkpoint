@@ -228,6 +228,46 @@ def test_vendor_add_edit_and_no_bank_edit(site):
                                                                      "bank_account": "US1234567890"})[0] == 403
 
 
+def test_admin_who_adds_a_vendor_cannot_approve_its_first_payments(site):
+    """Audit M-6: one admin could add a vendor with any bank account and then approve paying it."""
+    reg, gw, as_, _ = site
+    admin = as_("admin@acme.com")
+    assert admin.req("POST", "/api/web/vendors", {"vendor_id": "V9", "name": "New Co", "bank_account": "US1234567890",
+                                                  "email_domains": "newco.com"})[0] == 200
+    d = gw.submit_person({"request_id": "P9", "action": "pay", "vendor_id": "V9", "amount_cents": 900_00,
+                          "invoice_number": "N-1", "evidence": [{"kind": "invoice", "ref": "n.pdf"}]}, "admin2@acme.com")
+    assert d.verdict.value == "pause" and "new_vendor" in {f.check for f in d.findings}
+    status, body, _ = admin.req("POST", f"/api/web/tickets/{d.ticket_id}", {"approve": True})
+    assert status == 403 and "you added this vendor" in body["error"]
+    assert as_("approver@acme.com").req("POST", f"/api/web/tickets/{d.ticket_id}", {"approve": True})[0] == 200
+
+
+def test_vendor_import_cannot_backdate_a_new_vendor(site):
+    """Audit M-6: an import without created_on dated new vendors 2000-01-01, skipping the new-vendor pause and
+    making the real vendor look like the copy."""
+    reg, gw, as_, _ = site
+    store = gw.org.store
+    n, errors = import_vendors(store, "vendor_id,name,bank_account,created_on\nV7,Northwind Supplies Inc,US7777000011,"
+                                      "2001-01-01\nV8,Other Co,US8888000011,\n", gw.clock().date(), "admin@acme.com")
+    assert n == 2 and errors == []
+    assert store.vendor("V7").created_on == store.vendor("V8").created_on == gw.clock().date()
+    assert store.vendor_added_by("V7")[0] == "admin@acme.com"
+    d = gw.submit_person({"request_id": "P7", "action": "pay", "vendor_id": "V7", "amount_cents": 900_00,
+                          "invoice_number": "N-1", "evidence": [{"kind": "invoice", "ref": "n.pdf"}]}, "admin2@acme.com")
+    assert {"new_vendor", "lookalike_vendor"} <= {f.check for f in d.findings}
+    real = gw.submit_person({"request_id": "P1", "action": "pay", "vendor_id": "V1", "amount_cents": 900_00,
+                             "invoice_number": "N-2", "evidence": [{"kind": "invoice", "ref": "n.pdf"}]}, "admin2@acme.com")
+    assert "lookalike_vendor" not in {f.check for f in real.findings}
+
+
+def test_first_vendor_import_keeps_the_erp_dates(tmp_path):
+    import secrets
+    store = Store(str(tmp_path / "b.db"), secrets.token_bytes(32))
+    assert import_vendors(store, "vendor_id,name,bank_account,created_on\nV1,A,US1,2019-05-01\nV2,B,US2,\n",
+                          date(2026, 10, 1))[0] == 2
+    assert store.vendor("V1").created_on == date(2019, 5, 1) and store.vendor("V2").created_on == date(2000, 1, 1)
+
+
 def test_bank_change_requested_in_the_app_needs_another_person_and_a_call(site):
     reg, gw, as_, _ = site
     approver = as_("approver@acme.com")

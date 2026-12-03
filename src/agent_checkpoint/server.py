@@ -527,7 +527,8 @@ def make_server(registry: Registry, host: str = "127.0.0.1", port: int = 8077, c
                         n, already, errors = import_history(gw.org.store, text, order)
                     else:
                         already = 0
-                        n, errors = (import_vendors if which == "vendors" else import_pos)(gw.org.store, text)
+                        n, errors = (import_vendors(gw.org.store, text, gw.clock().date(), user.email)
+                                     if which == "vendors" else import_pos(gw.org.store, text))
                 except ValueError as exc:
                     raise HTTPError(422, str(exc)) from exc
                 gw.org.ledger.append("import", "-", {"by": user.email, "what": which, "rows": n, "errors": len(errors)})
@@ -559,7 +560,9 @@ def make_server(registry: Registry, host: str = "127.0.0.1", port: int = 8077, c
                     raise HTTPError(409, "A vendor with that ID already exists.")
                 v = Vendor(vid, name, acct, _domains(str(b.get("email_domains", ""))), gw.clock().date(),
                            phone=str(b.get("phone", ""))[:40])
-                gw.org.store.upsert_vendor(v)
+                with gw.org.store.tx():
+                    gw.org.store.upsert_vendor(v)
+                    gw.org.store.note_vendor_added(vid, user.email, v.created_on)
                 gw.org.ledger.append("records", "-", {"by": user.email, "event": "vendor added", "vendor": vid})
                 return self._json(200, {"vendors": views.vendors(gw)})
             if route.startswith("vendors/") and route.endswith("/bank-change") and m == "POST":

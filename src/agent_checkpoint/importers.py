@@ -176,14 +176,22 @@ def _domains(raw: str) -> tuple[str, ...]:
 
 # --- vendors and purchase orders -----------------------------------------------------------
 
-def import_vendors(store: Store, text: str) -> tuple[int, list[str]]:
-    errors, vendors = [], []
+def import_vendors(store: Store, text: str, today: date | None = None, by: str = "") -> tuple[int, list[str]]:
+    """The first import into an empty vendor list is the company's existing master (from its ERP), so its
+    created_on dates are kept. After that, a vendor new to the list is dated today, whatever the file says:
+    a backdated vendor would skip the new-vendor pause and make the real vendor look like the copy."""
+    today = today or date.today()
+    onboarding = not store.counts()["vendors"]
+    errors, vendors, added = [], [], []
     for n, r in _records(text, ["name", "bank_account"], ["vendor_id", "email_domains", "created_on", "phone"]):
         try:
             vid = (r.get("vendor_id") or "V-" + re.sub(r"[^A-Z0-9]", "", r["name"].upper())[:20])[:64]
             if not r["name"] or not r["bank_account"]:
                 raise ValueError("name and bank account are required")
-            created = parse_date(r["created_on"]) if r.get("created_on") else date(2000, 1, 1)
+            if onboarding:
+                created = parse_date(r["created_on"]) if r.get("created_on") else date(2000, 1, 1)
+            else:
+                created = today
             existing = store.vendor(vid)
             if existing and norm_account(existing.bank_account) != norm_account(r["bank_account"]):
                 raise ValueError(f"{vid}: the bank account differs from the one on file. Bank details "
@@ -200,6 +208,7 @@ def import_vendors(store: Store, text: str) -> tuple[int, list[str]]:
                                      "vendor screen, not by importing a file")
             else:
                 domains, phone = _domains(r.get("email_domains", "")), r.get("phone", "").strip()[:40]
+                added.append(vid)
             vendors.append(Vendor(vid, r["name"][:200], r["bank_account"][:64], domains,
                                   existing.created_on if existing else created,
                                   existing.bank_changed_on if existing else None, phone))
@@ -208,6 +217,9 @@ def import_vendors(store: Store, text: str) -> tuple[int, list[str]]:
     with store.tx():
         for v in vendors:
             store.upsert_vendor(v)
+        if by and not onboarding:
+            for vid in added:
+                store.note_vendor_added(vid, by, today)
     return len(vendors), errors
 
 

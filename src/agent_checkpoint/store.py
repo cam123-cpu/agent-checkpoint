@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS executions (
     request_id TEXT PRIMARY KEY, receipt_id TEXT NOT NULL, at TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL CHECK (status IN ('pending', 'executed', 'failed', 'unknown'))
 );
+CREATE TABLE IF NOT EXISTS vendor_added (vendor_id TEXT PRIMARY KEY, by TEXT NOT NULL, on_date TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS activity (agent_id TEXT NOT NULL, at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS requests (request_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, body TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS activity_agent ON activity (agent_id, at);
@@ -249,6 +250,14 @@ class Store:
         key = norm_account(account)
         return next((v for v in self.vendors() if v.vendor_id != other_than and norm_account(v.bank_account) == key),
                     None)
+
+    def note_vendor_added(self, vendor_id: str, by: str, on: date) -> None:
+        """Who put a vendor (and so its bank account) on file: they can't also approve its first payments."""
+        self.q("INSERT OR IGNORE INTO vendor_added VALUES (?, ?, ?)", (vendor_id, by.strip().lower(), on.isoformat()))
+
+    def vendor_added_by(self, vendor_id: str) -> tuple[str, date] | None:
+        rows = self.q("SELECT by, on_date FROM vendor_added WHERE vendor_id = ?", (vendor_id,))
+        return (rows[0][0], date.fromisoformat(rows[0][1])) if rows else None
 
     def email_domains_on_file(self) -> list[str]:
         return sorted({d for (raw,) in self.q("SELECT email_domains FROM vendors") for d in json.loads(raw)})
