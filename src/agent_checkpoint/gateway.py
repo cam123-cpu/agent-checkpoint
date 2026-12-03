@@ -111,10 +111,12 @@ class Gateway:
         self.org = org
         self.clock = clock
         self.person_disabled: Callable[[str], bool] = lambda person: False  # set by Registry from web accounts
+        self.refresh: Callable[[], None] = lambda: None  # set by Registry: picks up policy.json edited elsewhere
 
     # --- agents -----------------------------------------------------------------------
 
     def submit(self, raw: dict, *, agent_id: str, actor: str = "agent") -> Decision:
+        self.refresh()
         org, start, now = self.org, time.perf_counter(), self.clock()
         try:
             req = ActionRequest.from_dict(raw, agent_id=agent_id, on=now.date())
@@ -198,6 +200,7 @@ class Gateway:
         transaction that is always rolled back: each row that would be paid is recorded *temporarily*, so a
         later row in the same file is seen as a duplicate or a split, and then nothing is kept.
         """
+        self.refresh()
         org, now = self.org, self.clock()
         results = []
         weights = learned_weights(org.store.tickets("approved") + org.store.tickets("rejected"))
@@ -276,6 +279,7 @@ class Gateway:
 
     def resolve(self, ticket_id: str, approver: str, approve: bool, note: str = "", *,
                 callback_verified: bool = False, fraud: bool = False) -> dict:
+        self.refresh()
         org, now = self.org, self.clock()
         approver = norm_person(approver)
         pending = None
@@ -344,6 +348,7 @@ class Gateway:
 
     def report_fraud(self, request_id: str, reporter: str) -> None:
         """For blocked actions (no ticket): send what was seen to the shared fraud network."""
+        self.refresh()
         if norm_person(reporter) not in self.org.policy.approvers or self.person_disabled(norm_person(reporter)):
             raise CheckpointError(403, "only approvers can report fraud")
         previous = self.org.ledger.find(request_id, "decision")

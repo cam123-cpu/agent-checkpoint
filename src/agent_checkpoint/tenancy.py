@@ -27,7 +27,7 @@ import threading
 from dataclasses import replace
 
 from .accounts import Accounts, User
-from .gateway import Gateway, Org
+from .gateway import CheckpointError, Gateway, Org
 from .intel import Intel
 from .ledger import Ledger
 from .notify import ConsoleNotifier, WebhookNotifier
@@ -228,6 +228,28 @@ class Registry:
                 found = who
         return found
 
+    @staticmethod
+    def _policy_watcher(path: str, gw: Gateway):
+        """A running server must follow policy.json when another process (the CLI, an editor) changes it: a limit
+        cut or a switch of mode must not wait for a restart. If the file can't be read, nothing is done."""
+        def stamp():
+            st = os.stat(path)
+            return st.st_mtime_ns, st.st_size, st.st_ino
+        seen = [stamp()]
+
+        def refresh() -> None:
+            try:
+                now = stamp()
+                if now == seen[0]:
+                    return
+                with open(path) as f:
+                    policy = Policy.from_json(f.read())
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                raise CheckpointError(503, f"The company's policy.json can't be read ({type(exc).__name__}). "
+                                           "Nothing was done; fix the file and try again.") from exc
+            gw.org.policy, seen[0] = policy, now
+        return refresh
+
     def intel(self) -> Intel:
         if self._intel is None:
             with open(os.path.join(self.home, "network", "intel.key"), "rb") as f:
@@ -235,6 +257,11 @@ class Registry:
         return self._intel
 
     def gateway(self, org_id: str) -> Gateway:
+        with self._lock:
+            gw = self._orgs.get(org_id)
+        if gw is not None:
+            gw.refresh()
+            return gw
         with self._lock:
             if org_id in self._orgs:
                 return self._orgs[org_id]
@@ -263,6 +290,7 @@ class Registry:
         org.intel = self.intel()
         gw = Gateway(org)
         gw.person_disabled = self.accounts().is_disabled
+        gw.refresh = self._policy_watcher(os.path.join(self.org_dir(org_id), "policy.json"), gw)
         with self._lock:
             self._orgs[org_id] = gw
         return gw

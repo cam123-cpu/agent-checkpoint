@@ -339,3 +339,30 @@ def test_disabled_web_account_cannot_approve_even_if_still_listed(tmp_path):
     reg.accounts().set_disabled("bob@acme.com", True)  # e.g. disabled directly in the database
     gw = reg.gateway("acme")
     assert "bob@acme.com" in gw.org.policy.approvers and gw.person_disabled("bob@acme.com")
+
+
+def test_running_gateway_follows_policy_changes_made_by_another_process(tmp_path):
+    """Audit M-3 (P10): the CLI cut an agent's limit to $1 on disk; the running server still allowed $2,000."""
+    import os
+    from datetime import date
+
+    from agent_checkpoint.policy import AgentScope
+    from agent_checkpoint.store import Vendor
+    from agent_checkpoint.tenancy import Registry
+    reg = Registry(str(tmp_path))
+    reg.create_org("acme", "Acme")
+    reg.save_policy("acme", replace(reg.policy("acme"), mode="enforce"))
+    reg.add_agent("acme", "ap", AgentScope(("pay",), 100_000_00, 200_000_00))
+    gw = reg.gateway("acme")
+    gw.org.store.upsert_vendor(Vendor("V1", "Acme Supplies", ACCT, ("acmesupplies.com",), date(2024, 1, 1)))
+    other = Registry(str(tmp_path))  # e.g. `agent-checkpoint add-agent` or an editor, in another process
+    other.save_policy("acme", replace(other.policy("acme"), agents={"ap": AgentScope(("pay",), 1_00, 1_00)}))
+    d = gw.submit(pay("SMALL", 2_000_00, "INV-3", po=None), agent_id="ap")
+    assert d.verdict is Verdict.BLOCK and gw.org.policy.agents["ap"].max_amount_cents == 1_00
+    other.save_policy("acme", replace(other.policy("acme"), mode="shadow"))
+    assert reg.gateway("acme").org.policy.mode == "shadow"
+    with open(os.path.join(reg.org_dir("acme"), "policy.json"), "w") as f:
+        f.write("{ not json")  # a broken edit: refuse to act rather than keep using rules that may be stale
+    with pytest.raises(CheckpointError) as e:
+        gw.submit(pay("S2", 2_000_00, "INV-4", po=None), agent_id="ap")
+    assert e.value.status == 503 and gw.org.ledger.find("S2", "decision") is None
