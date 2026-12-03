@@ -90,3 +90,41 @@ def test_network_stores_no_raw_account_numbers(intel):
     intel.report("acme", account=FRAUD)
     rows = intel.db.execute("SELECT value FROM reports").fetchall()
     assert FRAUD not in str(rows) and intel.account_reports("gb33 bukb 2020 1555 5555 55") == 1
+
+
+def test_locked_fraud_network_blocks_quickly_without_holding_the_books(tmp_path, monkeypatch):
+    """Resilience (audit H4): with the network database locked, a payment waited ~14 s holding the company's
+    write lock. Now it is read before the lock, for at most a couple of seconds, and the payment is blocked."""
+    import sqlite3
+    import threading
+    import time
+    from dataclasses import replace
+
+    import agent_checkpoint.store as store_mod
+    from agent_checkpoint.policy import AgentScope
+    from agent_checkpoint.tenancy import Registry
+    reg = Registry(str(tmp_path))
+    reg.create_org("acme", "Acme")
+    reg.save_policy("acme", replace(reg.policy("acme"), mode="enforce"))
+    reg.add_agent("acme", "ap", AgentScope(("pay",), 100_000_00, 200_000_00))
+    gw = reg.gateway("acme")
+    gw.org.store.upsert_vendor(Vendor("V1", "Acme Supplies", ACCT, ("acmesupplies.com",), date(2024, 1, 1)))
+    lock = sqlite3.connect(str(tmp_path / "network" / "intel.db"), isolation_level=None)
+    lock.execute("BEGIN EXCLUSIVE")
+    monkeypatch.setattr(store_mod, "LOCK_SECONDS", 1.0)
+    out, books_free = {}, {}
+
+    def submit():
+        started = time.monotonic()
+        out["d"] = gw.submit(pay("L1", 1_000_00, "INV-L1", po=None), agent_id="ap")
+        out["seconds"] = time.monotonic() - started
+    t = threading.Thread(target=submit)
+    t.start()
+    time.sleep(0.5)  # the payment is waiting for the fraud network now
+    with gw.org.store.tx():
+        books_free["yes"] = True
+    t.join(15)
+    lock.execute("ROLLBACK")
+    assert books_free and out["seconds"] < 6
+    assert out["d"].verdict is Verdict.BLOCK and "checkpoint_error" in checks(out["d"])
+    assert gw.org.store.payments() == []

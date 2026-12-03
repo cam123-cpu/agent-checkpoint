@@ -27,6 +27,7 @@ import json
 import re
 import sqlite3
 import threading
+import time
 import unicodedata
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -202,6 +203,17 @@ class Store:
                 if outer:
                     self.db.execute("ROLLBACK")
                 raise
+
+    @contextmanager
+    def time_box(self, deadline: list[float]):
+        """While this block runs, any query still running after `deadline[0]` (a time.monotonic() value) is
+        interrupted with an error. Holds the lock, so no other thread's queries are affected."""
+        with self._locked():
+            self.db.set_progress_handler(lambda: time.monotonic() > deadline[0], 10_000)
+            try:
+                yield
+            finally:
+                self.db.set_progress_handler(None, 0)
 
     @contextmanager
     def scratch(self):

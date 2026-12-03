@@ -49,7 +49,9 @@ class Intel:
             raise ValueError("intel key must be at least 32 bytes")
         self._key = key
         self._lock = threading.Lock()
-        self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=10)
+        # A locked network database must not stall a payment for long: wait 2 seconds at most, then the check fails
+        # and the action is blocked (fail closed).
+        self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=2)
         self.db.executescript(SCHEMA)
 
     def _blind(self, account: str) -> str:

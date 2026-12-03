@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sqlite3
 import time
 import uuid
 from collections.abc import Callable
@@ -26,7 +27,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from .checks import Context, _sender_strings, domain_of, evaluate, learned_weights
+from .checks import Context, IntelSnapshot, _sender_strings, domain_of, evaluate, intel_snapshot, learned_weights
 from .intel import Intel
 from .ledger import Ledger
 from .models import RANK, ActionRequest, Decision, Finding, Verdict, money
@@ -132,6 +133,7 @@ class Gateway:
             raise CheckpointError(422, str(exc)) from exc
 
         notify = pending = None
+        intel = self._intel_for(req, now)  # before the lock: a slow network database must not hold the books
         with self._tx():
             previous = org.ledger.find(req.request_id, "decision")
             if previous is not None:
@@ -146,7 +148,7 @@ class Gateway:
 
             org.store.note_activity(agent_id, now)
             ctx = Context(
-                store=org.store, policy=org.policy, now=now, intel=org.intel, org_id=org.org_id, actor=actor,
+                store=org.store, policy=org.policy, now=now, intel=intel, org_id=org.org_id, actor=actor,
                 spent_today_cents=org.store.spent_on(agent_id, req.on),
                 recent_actions=org.store.activity_since(agent_id, now - timedelta(minutes=1)) - 1,
                 weights=learned_weights(org.store.tickets("approved") + org.store.tickets("rejected")),
@@ -210,6 +212,11 @@ class Gateway:
         org, now = self.org, self.clock()
         results = []
         weights = learned_weights(org.store.tickets("approved") + org.store.tickets("rejected"))
+        intel = None
+        if org.intel is not None:  # every account the file could pay, read before the lock
+            accounts = [r.get("bank_account", "") for r in rows]
+            accounts += [v.bank_account for v in (org.store.vendor(r["vendor_id"]) for r in rows) if v]
+            intel = IntelSnapshot(org.intel, accounts)
         with org.store.scratch():
             for row in rows:
                 raw = {"request_id": f"run-L{row['line']}", "action": "pay", "vendor_id": row["vendor_id"],
@@ -225,7 +232,7 @@ class Gateway:
                 except ValueError as exc:
                     results.append({**_run_row(row), "verdict": "block", "risk": 100, "reasons": [str(exc)]})
                     continue
-                ctx = Context(org.store, org.policy, now, org.intel, org.org_id, weights=weights, actor="run")
+                ctx = Context(org.store, org.policy, now, intel, org.org_id, weights=weights, actor="run")
                 verdict, risk, findings = evaluate(req, ctx)
                 results.append({**_run_row(row), "verdict": verdict.value, "risk": risk,
                                 "reasons": [f.message for f in sorted(findings, key=lambda f: -RANK[f.verdict])]})
@@ -288,7 +295,11 @@ class Gateway:
         self.refresh()
         org, now = self.org, self.clock()
         approver = norm_person(approver)
-        pending = None
+        pending = intel = None
+        if approve:  # read the fraud network for the re-check before taking the lock
+            before = org.store.ticket(ticket_id)
+            if before and before["status"] == "open":
+                intel = self._intel_for(ActionRequest.from_stored(before["request"]), now)
         with self._tx():
             t = org.store.ticket(ticket_id)
             if t is None:
@@ -325,7 +336,7 @@ class Gateway:
 
             if status == "approved":
                 # Re-check: anything that changed since the pause and now blocks wins.
-                ctx = Context(org.store, org.policy, now, org.intel, org.org_id,
+                ctx = Context(org.store, org.policy, now, intel or org.intel, org.org_id,
                               org.store.spent_on(req.agent_id, now.date()),
                               actor="person" if req.agent_id.startswith("person:") else "agent")
                 verdict, _, findings = evaluate(req, ctx)
@@ -350,8 +361,12 @@ class Gateway:
                     result["execution"], result["transfer_id"] = done["status"], None
             if status == "blocked_on_recheck":
                 result["reasons"] = entry["recheck"]
-            if fraud and not approve:
+        if fraud and not approve:
+            try:
                 self._report_fraud(req)
+            except sqlite3.Error as exc:  # the rejection stands; the network can be told again later
+                org.ledger.append("fraud_report_failed", req.request_id, {"error": type(exc).__name__})
+                result["fraud_report"] = "failed"
         if pending:
             result["execution"], result["transfer_id"] = self._finish(pending)
         return result
@@ -408,6 +423,12 @@ class Gateway:
     def _rows(findings) -> list[dict]:
         return [{"check": f.check, "verdict": f.verdict.value, "message": f.message, "weight": f.weight}
                 for f in findings]
+
+    def _intel_for(self, req: ActionRequest, now: datetime) -> IntelSnapshot | None:
+        try:
+            return intel_snapshot(req, Context(self.org.store, self.org.policy, now, self.org.intel, self.org.org_id))
+        except StoreBusy as exc:
+            raise CheckpointError(503, str(exc)) from exc
 
     @contextmanager
     def _tx(self):

@@ -271,3 +271,35 @@ def test_three_large_bills_in_a_month_that_add_up_past_the_limit_pause(gw, clock
         d = gw.submit(pay(f"S{i}", 8_000_00 + i * 100, f"INV-S{i}", po="PO-BIG"), agent_id="ap")
         clock.advance(days=10)
     assert d.verdict is Verdict.PAUSE and "split_payment" in checks(d)
+
+
+def test_a_check_that_runs_too_long_blocks(gw, monkeypatch):
+    """Resilience: a check is time-boxed. Past CHECK_SECONDS the action is blocked (fail closed)."""
+    import time
+
+    import agent_checkpoint.checks as checks_mod
+
+    def slow_check(req, ctx):
+        time.sleep(0.3)
+        return []
+    monkeypatch.setattr(checks_mod, "CHECK_SECONDS", 0.1)
+    monkeypatch.setattr(checks_mod, "CHECKS", (slow_check,) + checks_mod.CHECKS)
+    d = gw.submit(pay(), agent_id="ap")
+    assert d.verdict is Verdict.BLOCK and "checkpoint_timeout" in checks(d) and gw.org.store.payments() == []
+
+
+def test_a_runaway_query_inside_a_check_is_interrupted(gw, monkeypatch):
+    import time
+
+    import agent_checkpoint.checks as checks_mod
+
+    def heavy_check(req, ctx):
+        ctx.store.q("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT COUNT(*) FROM c")
+        return []
+    monkeypatch.setattr(checks_mod, "CHECK_SECONDS", 0.2)
+    monkeypatch.setattr(checks_mod, "CHECKS", (heavy_check,) + checks_mod.CHECKS)
+    started = time.monotonic()
+    d = gw.submit(pay(), agent_id="ap")
+    assert time.monotonic() - started < 3
+    assert d.verdict is Verdict.BLOCK and "checkpoint_error" in checks(d)
+    assert gw.org.store.vendor("V1") is not None  # the connection is still usable afterwards

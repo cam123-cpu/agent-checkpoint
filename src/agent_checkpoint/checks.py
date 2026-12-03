@@ -8,14 +8,19 @@ only the *ranking* of the approval queue, never a verdict, so feedback can't tra
 checkpoint into letting something through.
 
 If a check itself fails (a bug, bad data), the checkpoint **fails closed**: the action is
-blocked and the error is recorded.
+blocked and the error is recorded. The same goes for a check that takes longer than
+`CHECK_SECONDS`: its database queries are interrupted and the action is blocked. The fraud
+network is read before the company's write lock is taken (`IntelSnapshot`), with its own short
+time limit, so a slow or locked network database never holds up a company's books.
 """
 
 from __future__ import annotations
 
 import math
 import re
+import sqlite3
 import statistics
+import time
 import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -27,6 +32,8 @@ from .policy import Policy
 from .store import Store, last4, norm_account, norm_invoice
 
 B, P = Verdict.BLOCK, Verdict.PAUSE
+CHECK_SECONDS = 2.0   # a check that runs longer than this blocks the action
+INTEL_SECONDS = 2.0   # time allowed for all fraud-network reads for one action
 
 
 @dataclass
@@ -169,6 +176,53 @@ def _accounts_in_play(req, ctx) -> list[str]:
             if payment.invoice_key == key:
                 add(payment.bank_account)
     return seen
+
+
+class IntelSnapshot:
+    """Fraud-network answers fetched before the write lock is taken. If the network database can't answer in
+    time, every later question raises, so `check_fraud_network` fails and the action is blocked (fail closed).
+    A question not asked in advance (the vendor's account changed in between) is asked live."""
+
+    def __init__(self, intel: Intel, accounts=(), domains=(), seconds: float | None = None):
+        self.intel, self.error = intel, None
+        self._accounts: dict[str, int] = {}
+        self._domains: dict[str, int] = {}
+        deadline = time.monotonic() + (INTEL_SECONDS if seconds is None else seconds)
+        try:
+            for a in accounts:
+                if norm_account(a) and norm_account(a) not in self._accounts:
+                    self._check_time(deadline)
+                    self._accounts[norm_account(a)] = intel.account_reports(a)
+            for d in domains:
+                if d and d.lower() not in self._domains:
+                    self._check_time(deadline)
+                    self._domains[d.lower()] = intel.domain_reports(d)
+        except (sqlite3.Error, TimeoutError) as exc:
+            self.error = exc
+
+    @staticmethod
+    def _check_time(deadline: float) -> None:
+        if time.monotonic() > deadline:
+            raise TimeoutError("the fraud network did not answer in time")
+
+    def account_reports(self, account: str) -> int:
+        if self.error:
+            raise self.error
+        key = norm_account(account)
+        return self._accounts[key] if key in self._accounts else self.intel.account_reports(account)
+
+    def domain_reports(self, domain: str) -> int:
+        if self.error:
+            raise self.error
+        key = (domain or "").lower()
+        return self._domains[key] if key in self._domains else self.intel.domain_reports(domain)
+
+
+def intel_snapshot(req, ctx) -> IntelSnapshot | None:
+    """Read everything check_fraud_network will ask about, outside the write lock."""
+    if ctx.intel is None:
+        return None
+    return IntelSnapshot(ctx.intel, _accounts_in_play(req, ctx), _senders(req))
 
 
 def check_fraud_network(req, ctx):
@@ -548,12 +602,19 @@ CHECKS = (
 
 def evaluate(req: ActionRequest, ctx: Context) -> tuple[Verdict, int, tuple[Finding, ...]]:
     findings: list[Finding] = []
-    for check in CHECKS:
-        try:
-            findings.extend(check(req, ctx))
-        except Exception as exc:  # fail closed
-            findings.append(Finding("checkpoint_error", B, f"{check.__name__} failed ({type(exc).__name__}); "
-                                                           "blocked until it can be checked", 1.0))
+    deadline = [0.0]
+    with ctx.store.time_box(deadline):
+        for check in CHECKS:
+            started = time.monotonic()
+            deadline[0] = started + CHECK_SECONDS
+            try:
+                findings.extend(check(req, ctx))
+            except Exception as exc:  # fail closed
+                findings.append(Finding("checkpoint_error", B, f"{check.__name__} failed ({type(exc).__name__}); "
+                                                               "blocked until it can be checked", 1.0))
+            if time.monotonic() - started > CHECK_SECONDS:
+                findings.append(Finding("checkpoint_timeout", B, f"{check.__name__} took longer than {CHECK_SECONDS:g}s; "
+                                                                 "blocked until it can be checked", 1.0))
     verdict = max((f.verdict for f in findings), key=RANK.__getitem__, default=Verdict.GO)
     keep = 1.0
     for f in findings:
