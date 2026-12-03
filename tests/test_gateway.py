@@ -369,3 +369,14 @@ def test_running_gateway_follows_policy_changes_made_by_another_process(tmp_path
     with pytest.raises(CheckpointError) as e:
         gw.submit(pay("S2", 2_000_00, "INV-4", po=None), agent_id="ap")
     assert e.value.status == 503 and gw.org.ledger.find("S2", "decision") is None
+
+
+def test_agent_cannot_use_request_ids_the_checkpoint_reserves(gw):
+    """Audit L-2 (P7): an agent payment named run-L2 broke the next payment-run check with an IntegrityError."""
+    for rid in ("run-L2", "RUN-L2", "bank-1", "hist-abc"):
+        with pytest.raises(CheckpointError) as e:
+            gw.submit(pay(rid, 1_000_00, "INV-R", po=None), agent_id="ap")
+        assert e.value.status == 422 and gw.org.ledger.find(rid, "rejected")
+    out = gw.check_run([{"line": 2, "vendor_id": "V1", "vendor_name": "Acme", "invoice_number": "INV-OTHER",
+                         "amount_cents": 50_00, "bank_account": "", "po_number": ""}], "cfo@acme.com", "x")
+    assert out["rows"][0]["verdict"] == "go"

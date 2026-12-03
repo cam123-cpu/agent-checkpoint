@@ -70,6 +70,10 @@ def phone_message(org: Org, req: ActionRequest, findings) -> str:
     return f"{org.name}: agent {req.agent_id} wants to {verb} {who}. {reasons}. Approve?"
 
 
+# Request ids the checkpoint makes itself: payment-run lines, bank changes made in the app, imported history.
+# An agent using one could collide with them and have its payment reported as a payment-run line.
+RESERVED_IDS = ("run-", "bank-", "hist-")
+
 _ACCOUNTISH = re.compile(r"\b(?=[A-Za-z0-9 ]*\d{6})[A-Za-z]{0,4}\d[\dA-Za-z ]{7,40}\d\b")
 
 
@@ -120,6 +124,8 @@ class Gateway:
         org, start, now = self.org, time.perf_counter(), self.clock()
         try:
             req = ActionRequest.from_dict(raw, agent_id=agent_id, on=now.date())
+            if actor == "agent" and req.request_id.lower().startswith(RESERVED_IDS):
+                raise ValueError(f"request_id may not start with {', '.join(RESERVED_IDS)} (the checkpoint uses those)")
         except ValueError as exc:
             rid = str(raw.get("request_id", "-"))[:128] if isinstance(raw, dict) else "-"
             org.ledger.append("rejected", rid, {"agent_id": agent_id, "error": str(exc)})
