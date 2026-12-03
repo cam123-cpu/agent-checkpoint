@@ -12,6 +12,11 @@ from dataclasses import asdict, dataclass, field, fields
 from .models import ACTIONS
 
 
+def norm_person(identity: str) -> str:
+    """How a person's identity is compared everywhere: trimmed and lowercased (emails are case-insensitive)."""
+    return str(identity or "").strip().lower()
+
+
 @dataclass(frozen=True)
 class AgentScope:
     allowed_actions: tuple[str, ...]
@@ -54,6 +59,8 @@ class Policy:
             raise ValueError("mode must be shadow or enforce")
         if self.dual_approval_cents < self.approval_limit_cents:
             raise ValueError("dual_approval_cents must be at least approval_limit_cents")
+        # One person, one identity: "Bob@Acme.com" and "bob@acme.com" must not count as two approvers.
+        object.__setattr__(self, "approvers", tuple(dict.fromkeys(norm_person(a) for a in self.approvers if norm_person(a))))
 
     def to_json(self) -> str:
         d = asdict(self)

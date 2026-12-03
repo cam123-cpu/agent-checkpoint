@@ -31,7 +31,7 @@ from .gateway import Gateway, Org
 from .intel import Intel
 from .ledger import Ledger
 from .notify import ConsoleNotifier, WebhookNotifier
-from .policy import AgentScope, Policy
+from .policy import AgentScope, Policy, norm_person
 from .rails import SandboxRail
 from .receipts import Signer, Verifier
 from .store import Store
@@ -128,6 +128,9 @@ class Registry:
         return self._new_key("ack", org_id, "agent", agent_id)
 
     def add_approver(self, org_id: str, email: str) -> str:
+        email = norm_person(email)
+        if not email:
+            raise ValueError("approver email is required")
         p = self.policy(org_id)
         if email not in p.approvers:
             self.save_policy(org_id, replace(p, approvers=p.approvers + (email,)))

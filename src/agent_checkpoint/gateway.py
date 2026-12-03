@@ -30,7 +30,7 @@ from .intel import Intel
 from .ledger import Ledger
 from .models import RANK, ActionRequest, Decision, Finding, Verdict, money
 from .notify import Notifier
-from .policy import Policy
+from .policy import Policy, norm_person
 from .rails import Rail
 from .receipts import ReceiptError, Signer
 from .store import Payment, Store, last4, norm_account, norm_invoice
@@ -243,6 +243,7 @@ class Gateway:
     def resolve(self, ticket_id: str, approver: str, approve: bool, note: str = "", *,
                 callback_verified: bool = False, fraud: bool = False) -> dict:
         org, now = self.org, self.clock()
+        approver = norm_person(approver)
         with org.store.tx():
             t = org.store.ticket(ticket_id)
             if t is None:
@@ -252,7 +253,7 @@ class Gateway:
             req = ActionRequest.from_stored(t["request"])
             if approver not in org.policy.approvers:
                 raise CheckpointError(403, f"{approver} is not an approver for {org.name}")
-            if req.instructed_by and req.instructed_by.identity.lower() == approver.lower():
+            if req.instructed_by and norm_person(req.instructed_by.identity) == approver:
                 raise CheckpointError(403, "the person who asked for an action can't approve it")
             if now > datetime.fromisoformat(t["expires_at"]):
                 org.store.update_ticket(ticket_id, status="expired", approvals=t["approvals"])
@@ -263,7 +264,7 @@ class Gateway:
                 if req.action == "change_bank" and not callback_verified:
                     raise CheckpointError(422, "bank changes need callback_verified: confirm by phone with "
                                                "the number on file first")
-                if any(a["by"] == approver for a in approvals):
+                if any(norm_person(a["by"]) == approver for a in approvals):
                     raise CheckpointError(409, "you have already approved this; a second approver is needed")
                 approvals.append({"by": approver, "at": now.isoformat(), "note": note[:500],
                                   "callback_verified": callback_verified})
@@ -303,7 +304,7 @@ class Gateway:
 
     def report_fraud(self, request_id: str, reporter: str) -> None:
         """For blocked actions (no ticket): send what was seen to the shared fraud network."""
-        if reporter not in self.org.policy.approvers:
+        if norm_person(reporter) not in self.org.policy.approvers:
             raise CheckpointError(403, "only approvers can report fraud")
         previous = self.org.ledger.find(request_id, "decision")
         if previous is None:

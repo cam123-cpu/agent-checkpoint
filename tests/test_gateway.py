@@ -55,6 +55,40 @@ def test_dual_approval_needs_two_different_people(gw):
     assert len(gw.org.store.payments()) == 1
 
 
+def test_one_person_with_two_spellings_of_their_email_is_still_one_approver(gw):
+    """Audit H-3 (P3): approver identities differing only in case must not satisfy dual approval alone."""
+    gw.org.policy = replace(gw.org.policy, approvers=("Bob@acme.com", " bob@ACME.com", "cfo@acme.com"))
+    assert gw.org.policy.approvers == ("bob@acme.com", "cfo@acme.com")
+    d = gw.submit(pay(amount=60_000_00, po="PO-BIG"), agent_id="ap")
+    assert gw.resolve(d.ticket_id, "Bob@acme.com", True)["status"] == "open"
+    with pytest.raises(CheckpointError) as e:
+        gw.resolve(d.ticket_id, "bob@acme.com", True)
+    assert e.value.status == 409 and gw.org.store.payments() == []
+
+
+def test_api_key_and_web_sign_in_for_one_person_count_once(tmp_path):
+    """Audit H-3 (P3b): `add-approver Bob@Acme.com` plus a web account bob@acme.com is one approver, not two."""
+    from datetime import date
+
+    from agent_checkpoint.policy import AgentScope
+    from agent_checkpoint.store import Vendor
+    from agent_checkpoint.tenancy import Registry
+    reg = Registry(str(tmp_path))
+    reg.create_org("acme", "Acme")
+    reg.save_policy("acme", replace(reg.policy("acme"), mode="enforce"))
+    reg.add_agent("acme", "ap", AgentScope(("pay",), 100_000_00, 200_000_00))
+    key = reg.add_approver("acme", "Bob@Acme.com")
+    reg.add_user("acme", "Bob@Acme.com", "approver", "correct horse battery staple")
+    assert reg.policy("acme").approvers == ("bob@acme.com",)
+    gw = reg.gateway("acme")
+    gw.org.store.upsert_vendor(Vendor("V1", "Acme Supplies", ACCT, ("acmesupplies.com",), date(2024, 1, 1)))
+    d = gw.submit(pay(amount=60_000_00, po="PO-NONE"), agent_id="ap")
+    assert gw.resolve(d.ticket_id, reg.lookup(key)["name"], True)["status"] == "open"
+    with pytest.raises(CheckpointError) as e:
+        gw.resolve(d.ticket_id, "bob@acme.com", True)
+    assert e.value.status == 409 and gw.org.store.payments() == []
+
+
 def test_only_approvers_and_never_the_requester(gw):
     d = gw.submit(pay(amount=12_000_00, po="PO-BIG", instructed_by={"source": "human", "identity": "cfo@acme.com"}),
                   agent_id="ap")
