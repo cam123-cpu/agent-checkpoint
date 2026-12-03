@@ -180,8 +180,15 @@ operator points both at one network database.
 ### What "tamper-evident" means here
 
 Triggers refuse UPDATE and DELETE. Every entry chains to the previous one and is HMAC-signed, so a
-rewrite fails `verify()` even if someone with file access drops the triggers. Deleting the newest
-entries is caught by comparing with a published `head`. Claim **tamper-evident**, not "impossible
+rewrite fails `verify()` even if someone with file access drops the triggers, **as long as they
+can't read the signing key**. By default that key sits next to the ledger in the data folder, and
+someone who can write that folder can rewrite and re-sign the whole log. So, for a log you rely on:
+set `CHECKPOINT_LEDGER_KEY_DIR` to keep each company's key outside the data folder (the server warns
+while a key is still next to its ledger), and turn on `"publish_head": true` in `notify.json` to
+send the latest hash to your webhook's channel. Check a saved head with
+`agent-checkpoint verify acme --expect '{"seq": 120, "hash": "..."}'` or
+`GET /v1/ledger/verify?seq=120&hash=...`; that also catches deleted newest entries. Claim
+**tamper-evident against people who can't reach the key or the published heads**, not "impossible
 to edit".
 
 ## Running it for a real pilot

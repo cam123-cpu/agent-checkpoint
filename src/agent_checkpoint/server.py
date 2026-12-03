@@ -493,7 +493,12 @@ def make_server(registry: Registry, host: str = "127.0.0.1", port: int = 8077, c
             if path == "/v1/report" and m == "GET":
                 return self._json(200, shadow_report(gw.org.ledger, qp("since"), qp("until")))
             if path == "/v1/ledger/verify" and m == "GET":
-                ok, why = gw.org.ledger.verify()
+                expected = None
+                if qp("seq") or qp("hash"):  # check against a head published earlier
+                    if not qp("seq").isdigit() or not re.fullmatch(r"[0-9a-f]{64}", qp("hash")):
+                        raise HTTPError(422, "seq must be a number and hash 64 hex characters")
+                    expected = {"seq": int(qp("seq")), "hash": qp("hash")}
+                ok, why = gw.org.ledger.verify(expected)
                 return self._json(200, {"ok": ok, "detail": why, "head": gw.org.ledger.head()})
             if path == "/v1/ledger/head" and m == "GET":
                 return self._json(200, gw.org.ledger.head())

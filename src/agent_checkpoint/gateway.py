@@ -117,6 +117,10 @@ class Gateway:
         self.clock = clock
         self.person_disabled: Callable[[str], bool] = lambda person: False  # set by Registry from web accounts
         self.refresh: Callable[[], None] = lambda: None  # set by Registry: picks up policy.json edited elsewhere
+        # Optional: send the ledger head somewhere the operator doesn't control (notify.json publish_head).
+        self.head_publisher: Callable[[str, dict], None] | None = None
+        self.publish_head_seconds = 3600.0
+        self._published: tuple[int, float] = (0, float("-inf"))
 
     # --- agents -----------------------------------------------------------------------
 
@@ -189,6 +193,7 @@ class Gateway:
                 d.returned = Verdict.BLOCK
         if notify:
             org.notifier.send(*notify, org.policy.approvers)
+        self.publish_head()
         return d
 
     # --- people (web app) -------------------------------------------------------------
@@ -369,7 +374,20 @@ class Gateway:
                 result["fraud_report"] = "failed"
         if pending:
             result["execution"], result["transfer_id"] = self._finish(pending)
+        self.publish_head()
         return result
+
+    def publish_head(self, force: bool = False) -> dict | None:
+        """Publish the ledger head if it moved and the interval has passed. Returns what was published."""
+        if self.head_publisher is None:
+            return None
+        head, now = self.org.ledger.head(), time.monotonic()
+        seq, last = self._published
+        if not force and (head["seq"] == seq or now - last < self.publish_head_seconds):
+            return None
+        self._published = (head["seq"], now)
+        self.head_publisher(self.org.org_id, head)
+        return head
 
     def report_fraud(self, request_id: str, reporter: str) -> None:
         """For blocked actions (no ticket): send what was seen to the shared fraud network."""

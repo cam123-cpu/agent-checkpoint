@@ -38,7 +38,9 @@ tests run in CI on every push.
 | Single sign-on | OpenID Connect authorization code flow with PKCE (S256); `state` single-use, encrypted, expiring and bound to the browser by a cookie (stops sign-in CSRF); `nonce` checked; ID token RS256 signature verified against the provider's published keys (refetched on rotation); `alg` none/HS256 refused; issuer, audience, authorized party, expiry, issued-at and not-before checked; Microsoft own tenant only, identified by directory sign-in name with tenant id checked; Google needs verified email and Workspace domain; optional domain allow-list; never creates accounts; person must belong to that company; error messages come from a fixed list (nothing reflected) | `test_sso.py` (15 rejection cases, key rotation, PKCE), mutation-checked |
 
 Also: slow or silent connections time out (30 s) and TLS handshakes happen off the accept loop;
-failures inside a check block the action (fail closed); the audit log is tamper-evident.
+failures inside a check block the action (fail closed); the audit log is tamper-evident against
+anyone who can't read its signing key, so keep that key outside the data folder
+(`CHECKPOINT_LEDGER_KEY_DIR`) and publish the ledger head (see the README).
 
 ## Penetration test
 

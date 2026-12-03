@@ -7,21 +7,29 @@
       network/intel.db, intel.key   the shared fraud network
       orgs/<org_id>/
         policy.json             the company's rules (edit this)
-        notify.json             optional: {"webhook_url": "...", "approve_url": "..."}
+        notify.json             optional: {"webhook_url": "...", "approve_url": "...",
+                                "publish_head": true, "publish_head_minutes": 60}
         books.db                vendors, POs, payments, tickets, transfers
-        ledger.db               the tamper-evident log
+        ledger.db               the hash-chained, signed log (see ledger.py for what that does and doesn't prove)
         ledger.key, data.key, signing.pem   secrets, mode 600
 
 Every company is its own folder and its own databases, so no query can cross companies.
+
+The ledger key signs the audit log. Kept next to `ledger.db`, it lets anyone who can write the
+data folder rewrite history and re-sign it. Set `CHECKPOINT_LEDGER_KEY_DIR` to a folder outside
+the data folder (another volume, a secrets mount) and each company's key lives there as
+`<org_id>.key`; a warning is printed while a key is still next to its ledger.
 """
 
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import re
 import secrets
+import sys
 import threading
 from dataclasses import replace
 
@@ -36,6 +44,7 @@ from .receipts import Signer, Verifier
 from .store import Store
 
 _ORG = re.compile(r"^[a-z0-9][a-z0-9-]{1,40}$")
+LEDGER_KEY_DIR = "CHECKPOINT_LEDGER_KEY_DIR"
 
 
 def _hash(key: str) -> str:
@@ -97,7 +106,11 @@ class Registry:
             f.write((policy or Policy()).to_json())
         with open(os.path.join(d, "org.json"), "w") as f:
             json.dump({"org_id": org_id, "name": name}, f)
-        _write_secret(os.path.join(d, "ledger.key"), secrets.token_bytes(32))
+        key_dir = os.environ.get(LEDGER_KEY_DIR)
+        if key_dir:
+            os.makedirs(key_dir, exist_ok=True)
+        _write_secret(os.path.join(key_dir, f"{org_id}.key") if key_dir else os.path.join(d, "ledger.key"),
+                      secrets.token_bytes(32))
         _write_secret(os.path.join(d, "data.key"), secrets.token_bytes(32))
         Signer.generate(org_id).save(os.path.join(d, "signing.pem"))
 
@@ -235,6 +248,31 @@ class Registry:
         who = cached[1].get(_hash(key))  # a dict lookup on a hash of the key: reveals nothing about stored keys
         return dict(who) if who else None
 
+    def _ledger_key(self, org_id: str, org_dir: str) -> bytes:
+        """The company's ledger key: from CHECKPOINT_LEDGER_KEY_DIR if set, else (with a warning) the data folder.
+        Two different keys for one company is refused rather than guessed between."""
+        local = os.path.join(org_dir, "ledger.key")
+        key_dir = os.environ.get(LEDGER_KEY_DIR)
+        outside = os.path.join(key_dir, f"{org_id}.key") if key_dir else ""
+        if outside and os.path.exists(outside):
+            with open(outside, "rb") as f:
+                key = f.read()
+            if os.path.exists(local):
+                with open(local, "rb") as f:
+                    if not hmac.compare_digest(f.read(), key):
+                        raise ValueError(f"{org_id}: ledger.key in the data folder differs from {outside}; "
+                                         "remove the one that is not in use")
+                print(f"warning: {org_id}: a copy of the ledger key is still in the data folder ({local}); "
+                      "delete it, or anyone who can write that folder can rewrite the audit log", file=sys.stderr)
+            return key
+        if not os.path.exists(local):
+            raise ValueError(f"{org_id}: no ledger key found" + (f" at {outside}" if outside else ""))
+        print(f"warning: {org_id}: the ledger key is stored next to the ledger ({local}). Anyone who can write the "
+              f"data folder can rewrite the audit log and re-sign it. Move it to ${LEDGER_KEY_DIR}/{org_id}.key "
+              "and publish the ledger head (notify.json publish_head).", file=sys.stderr)
+        with open(local, "rb") as f:
+            return f.read()
+
     @staticmethod
     def _policy_watcher(path: str, gw: Gateway):
         """A running server must follow policy.json when another process (the CLI, an editor) changes it: a limit
@@ -277,14 +315,14 @@ class Registry:
                 raise KeyError(org_id)
             with open(os.path.join(d, "org.json")) as f:
                 meta = json.load(f)
-            with open(os.path.join(d, "ledger.key"), "rb") as f:
-                ledger_key = f.read()
+            ledger_key = self._ledger_key(org_id, d)
             with open(os.path.join(d, "data.key"), "rb") as f:
                 data_key = f.read()
             store = Store(os.path.join(d, "books.db"), data_key)
             signer = Signer.load(os.path.join(d, "signing.pem"), org_id)
             notifier = ConsoleNotifier()
             np = os.path.join(d, "notify.json")
+            cfg = {}
             if os.path.exists(np):
                 with open(np) as f:
                     cfg = json.load(f)
@@ -298,6 +336,9 @@ class Registry:
         gw = Gateway(org)
         gw.person_disabled = self.accounts().is_disabled
         gw.refresh = self._policy_watcher(os.path.join(self.org_dir(org_id), "policy.json"), gw)
+        if cfg.get("publish_head") and isinstance(notifier, WebhookNotifier):
+            gw.head_publisher = notifier.publish_head
+            gw.publish_head_seconds = 60 * float(cfg.get("publish_head_minutes", 60))
         with self._lock:
             self._orgs[org_id] = gw
         return gw
