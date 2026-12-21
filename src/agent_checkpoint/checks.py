@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from difflib import SequenceMatcher
 
-from .intel import BLOCK_AT, Intel
+from .intel import BLOCK_AT, Intel, public_suffix, shared_domain
 from .models import RANK, ActionRequest, Finding, Verdict, money
 from .policy import Policy
 from .store import Store, last4, norm_account, norm_invoice
@@ -49,27 +49,61 @@ class Context:
     actor: str = "agent"  # agent | person (a request made in the web app) | run (a row of an uploaded payment run)
 
 
-_ADDR = re.compile(r"[^\s<>\"'(),;:@]+@([^\s<>\"'(),;:@]+)")
+# Addresses are read strictly: one plain local part, one @, one ordinary domain name. Anything else that contains an @
+# (a quoted local part, two @s, a stray quote) is "unreadable", never read as the friendliest address inside it.
+_LABEL = r"[^\W_](?:[\w\-]*[^\W_])?"
+_ADDRESS = re.compile(rf"[^\s<>\"(),;:@\[\]\\]+@((?:{_LABEL}\.)+{_LABEL})\.?")
+_LOOSE = re.compile(r"@([^\s<>\"'(),;:@]+)")   # only ever used to find *more* to object to
+_AROUND = " \t\r\n,;:()[]\"'"
+
+
+@dataclass(frozen=True)
+class Sender:
+    """What one From line says. `domains`: every domain named, the one that sent it first."""
+
+    domains: tuple[str, ...] = ()
+    shown: tuple[str, ...] = ()   # domains in the display name, beside an <address>
+    unreadable: bool = False
+
+
+def _one_address(text: str) -> str:
+    m = _ADDRESS.fullmatch(text)
+    return m.group(1).lower() if m else ""
+
+
+def read_sender(address: str) -> Sender:
+    """'ar@vendor.com', 'Vendor <ar@vendor.com>', 'ar@vendor.com via ap@us.com'. Anything malformed is unreadable, and
+    then every domain that can be made out in it is still listed, so a bad domain can't hide behind bad syntax."""
+    text = unicodedata.normalize("NFKC", address or "").strip()
+    inside = re.findall(r"<([^<>]*)>", text)
+    outside = re.sub(r"<[^<>]*>", " ", text)
+    ok = len(inside) <= 1 and "<" not in outside and ">" not in outside
+    real = [_one_address(inside[0].strip().removeprefix("mailto:"))] if inside else []
+    words = [w.strip(_AROUND) for w in outside.split() if "@" in w]
+    named = [_one_address(w.removeprefix("mailto:")) for w in words]
+    if ok and all(real) and all(named):
+        return Sender(tuple(dict.fromkeys(real + named)), tuple(dict.fromkeys(named)) if real else ())
+    loose = [m.group(1).strip(".").lower() for part in (*reversed(inside), outside) for m in _LOOSE.finditer(part)]
+    return Sender(tuple(dict.fromkeys(d for d in loose if d)), (), True)
 
 
 def domain_of(address: str) -> str:
-    """The domain that actually sent it: the address in <angle brackets> if there is one, else the first address."""
-    folded = unicodedata.normalize("NFKC", address or "")
-    bracket = re.findall(r"<([^<>]*)>", folded)
-    target = bracket[-1] if bracket else folded
-    m = _ADDR.search(target)
-    return m.group(1).strip(".").lower() if m else ""
+    """The domain that actually sent it: the address in <angle brackets> if there is one, else the first address.
+    Empty when the line can't be read with certainty."""
+    sender = read_sender(address)
+    return sender.domains[0] if sender.domains and not sender.unreadable else ""
 
 
 def display_spoof(address: str) -> str | None:
     """'"billing@vendor.com" <x@evil.example>': the name shows one address, the mail came from another."""
-    folded = unicodedata.normalize("NFKC", address or "")
-    if "<" not in folded:
-        return None
-    real = domain_of(folded)
-    shown = {m.group(1).strip(".").lower() for m in _ADDR.finditer(re.sub(r"<[^<>]*>", " ", folded))}
-    other = sorted(d for d in shown if d != real)
-    return other[0] if other and real else None
+    sender = read_sender(address)
+    if sender.unreadable:
+        inside = re.findall(r"<([^<>]*)>", unicodedata.normalize("NFKC", address or ""))
+        if not inside:
+            return None
+        sender = Sender(sender.domains, sender.domains[1:])
+    other = sorted(d for d in sender.shown if d != sender.domains[0])
+    return other[0] if other else None
 
 
 def _sender_strings(req: ActionRequest) -> list[str]:
@@ -82,12 +116,27 @@ def _sender_strings(req: ActionRequest) -> list[str]:
 
 def _senders(req: ActionRequest) -> list[str]:
     """Every sending domain mentioned, real sender first. Forwarded 'x@vendor via ap@us' yields both."""
-    out = []
+    return list(dict.fromkeys(d for s in _sender_strings(req) for d in read_sender(s).domains))
+
+
+def check_sender_readable(req, ctx):
+    """An email that doesn't say who sent it, or says it in a form that can't be read with certainty."""
+    if req.action not in ("pay", "change_bank", "refund"):
+        return []
+    # A bank change from an unknown domain is blocked, so hiding the domain must not get a milder answer.
+    verdict = B if req.action == "change_bank" else P
     for s in _sender_strings(req):
-        for d in [domain_of(s)] + [m.group(1).strip(".").lower() for m in _ADDR.finditer(unicodedata.normalize("NFKC", s))]:
-            if d and d not in out:
-                out.append(d)
-    return out
+        sender = read_sender(s)
+        if sender.unreadable:
+            return [Finding("sender_unreadable", verdict, "The sender's address isn't a normal email address, so it can't "
+                                                          "be checked. Look at the original message", 0.8)]
+        if not sender.domains:
+            return [Finding("sender_missing", verdict, "This came by email, but no sender address was given. Look at the "
+                                                       "original message", 0.7)]
+    if any(e.kind == "email" and not e.sender.strip() for e in req.evidence):
+        return [Finding("sender_missing", verdict, "An email is attached as evidence without its sender's address. Look "
+                                                   "at the original message", 0.7)]
+    return []
 
 
 def check_display_spoof(req, ctx):
@@ -97,7 +146,7 @@ def check_display_spoof(req, ctx):
         shown = display_spoof(s)
         if shown:
             return [Finding("display_name_spoof", B, f"The sender's name shows an address at {shown}, but the message "
-                                                     f"came from {domain_of(s)}", 0.95)]
+                                                     f"came from {read_sender(s).domains[0]}", 0.95)]
     return []
 
 
@@ -259,6 +308,10 @@ def check_invoice_account(req, ctx):
         return []
     if not norm_account(v.bank_account):  # never fall back to the account the request or invoice names
         return [Finding("no_account_on_file", B, f"{v.name} has no bank account on file, so there is nowhere to pay", 0.9)]
+    if any(ord(ch) > 127 and ch.isalnum() for ch in v.bank_account):  # saved before accounts were limited to A-Z, 0-9
+        return [Finding("bad_account_on_file", B, f"The account on file for {v.name} contains characters that are not "
+                                                  "plain letters and digits, so what the bank gets may not be what was "
+                                                  "checked. Request a bank change with the number typed again", 0.9)]
     if not req.bank_account_on_invoice:
         return []
     if norm_account(req.bank_account_on_invoice) != norm_account(v.bank_account):
@@ -313,11 +366,19 @@ def _forms(domain: str) -> set[str]:
 
 
 def _domain_known(domain: str, known: set[str]) -> bool:
-    """True when `domain` is one of `known`, including the same name in punycode and Unicode."""
+    """True when `domain` is one of `known` or a sub-domain of it (mail.vendor.com for vendor.com), including the same
+    name in punycode and Unicode. Only the owner of vendor.com can create names under it. That is not so under a
+    public suffix (co.uk) or a shared host (github.io, gmail.com), so there only the exact name counts."""
     forms = _forms(domain)
     if not forms:
         return False
-    return any(forms & _forms(k) for k in known)
+    for k in known:
+        for mine in _forms(k):
+            if mine in forms:
+                return True
+            if not (public_suffix(mine) or shared_domain(mine)) and any(f.endswith("." + mine) for f in forms):
+                return True
+    return False
 
 
 def _skeleton(domain: str) -> str:
@@ -411,30 +472,116 @@ def check_duplicate(req, ctx):
     if waiting and waiting["request_id"] != req.request_id:
         return [Finding("duplicate_pending", B, f"Invoice {req.invoice_number} is already waiting for approval "
                                                 f"(ticket {waiting['ticket_id']})", 0.9)]
-    lookback = max(ctx.policy.near_duplicate_days, ctx.policy.similar_invoice_days)
-    prior = ctx.store.payments_since(req.vendor_id, req.on - timedelta(days=lookback))
+    return _near_duplicate(req, ctx, key)
+
+
+@dataclass(frozen=True)
+class _Paid:
+    """An earlier payment, without its bank account (which would have to be decrypted)."""
+    request_id: str
+    vendor_id: str
+    invoice_key: str
+    amount_cents: int
+    on: date
+
+    @property
+    def where(self) -> str:
+        return (f"on line {self.request_id[5:]} of this payment run" if self.request_id.startswith("run-L")
+                else f"on {self.on.isoformat()}")
+
+
+NEAR_AMOUNT = 0.01      # numbers that merely contain one another: the amounts must be this close
+SAME_BILL_AMOUNT = 0.05  # numbers that read the same: room for a card fee or a late fee
+
+
+def _same_account_vendors(vendor_id: str, ctx) -> list[str]:
+    """This vendor's id, and the other vendor records paid to the same bank account."""
+    v = ctx.store.vendor(vendor_id)
+    if v is None or not norm_account(v.bank_account):
+        return [vendor_id]
+    rows = ctx.store.q("SELECT vendor_id FROM vendors WHERE bank_fp = ? AND vendor_id != ? ORDER BY vendor_id LIMIT 50",
+                       (ctx.store._bank_fp(v.bank_account), vendor_id))
+    return [vendor_id] + [r[0] for r in rows]
+
+
+def _near_duplicate(req, ctx, key: str) -> list[Finding]:
+    days = ctx.policy.near_duplicate_days
+    prior: list[_Paid] = []
+    for vendor_id in _same_account_vendors(req.vendor_id, ctx):
+        prior += [_Paid(*r[:4], date.fromisoformat(r[4])) for r in ctx.store.q(
+            "SELECT request_id, vendor_id, invoice_key, amount_cents, on_date FROM payments WHERE vendor_id = ? AND "
+            "kind = 'pay' AND amount_cents BETWEEN ? AND ? ORDER BY id",
+            (vendor_id, int(req.amount_cents * (1 - SAME_BILL_AMOUNT)) - 1,
+             int(req.amount_cents / (1 - SAME_BILL_AMOUNT)) + 1))]
+    mine = [p for p in prior if p.vendor_id == req.vendor_id]
+    same = [p for p in mine if p.amount_cents == req.amount_cents]
+    recent = next((p for p in same if abs((p.on - req.on).days) <= days), None)
+    if recent and not _on_schedule(req.on, [p.on for p in same]):
+        if recent.request_id.startswith("run-L"):
+            return [Finding("near_duplicate", P, f"Same amount to the same vendor {recent.where}, under a different "
+                                                 "invoice number", 0.5)]
+        return [Finding("near_duplicate", P, f"Same amount paid to this vendor {abs((recent.on - req.on).days)} days "
+                                             "earlier under a different invoice number", 0.5)]
     for p in prior:
-        if p.amount_cents == req.amount_cents and abs((p.on - req.on).days) <= ctx.policy.near_duplicate_days:
-            if p.request_id.startswith("run-L"):
-                return [Finding("near_duplicate", P, f"Same amount to the same vendor on line {p.request_id[5:]} of this "
-                                                     "payment run, under a different invoice number", 0.5)]
-            return [Finding("near_duplicate", P, f"Same amount paid to this vendor {abs((p.on - req.on).days)} days "
-                                                 "earlier under a different invoice number", 0.5)]
-    for p in prior:
-        close_amount = abs(p.amount_cents - req.amount_cents) <= max(p.amount_cents, req.amount_cents) // 100
-        if (close_amount and _similar_invoice(key, p.invoice_key)
-                and abs((p.on - req.on).days) <= ctx.policy.similar_invoice_days):
-            where = (f"on line {p.request_id[5:]} of this payment run" if p.request_id.startswith("run-L")
-                     else f"on {p.on.isoformat()}")
+        gap = abs(p.amount_cents - req.amount_cents) / max(p.amount_cents, req.amount_cents)
+        reads_same = _same_number(key, p.invoice_key)
+        if p.vendor_id != req.vendor_id:
+            if reads_same or key == p.invoice_key:
+                other = ctx.store.vendor(p.vendor_id)
+                return [Finding("near_duplicate", P, f"Invoice {req.invoice_number} looks like one already paid {p.where} "
+                                                     f"({money(p.amount_cents)}) under another vendor record, "
+                                                     f"{other.name if other else p.vendor_id}, with the same bank account",
+                                0.7)]
+            continue
+        loosely = (gap <= NEAR_AMOUNT and _similar_invoice(key, p.invoice_key)
+                   and abs((p.on - req.on).days) <= ctx.policy.similar_invoice_days)
+        if reads_same or loosely:
             return [Finding("near_duplicate", P, f"Invoice {req.invoice_number} looks like invoice key {p.invoice_key}, "
-                                                 f"paid {where} for {money(p.amount_cents)}: nearly the same number "
+                                                 f"paid {p.where} for {money(p.amount_cents)}: nearly the same number "
                                                  "and amount", 0.6)]
     return []
 
 
+def _on_schedule(on: date, paid: list[date]) -> bool:
+    """Is this the next bill of a fixed fee? Only when at least two earlier payments of exactly this amount set a
+    rhythm, and about a full interval has passed since the latest one. A bill sent twice arrives early, and pauses."""
+    days = sorted({d for d in paid if d <= on})[-7:]
+    if len(days) < 2 or len(days) < len(paid[-7:]):   # two on one day: no clear rhythm
+        return False
+    usual = statistics.median((b - a).days for a, b in zip(days, days[1:], strict=False))
+    since = (on - days[-1]).days
+    return since >= 3 and since >= usual - max(1, 0.15 * usual)  # at most a day early, or 15% for longer rhythms
+
+
+# Characters people and scanners mix up in a printed number.
+_READ_AS_DIGIT = str.maketrans({"O": "0", "Q": "0", "I": "1", "L": "1", "S": "5", "B": "8", "Z": "2"})
+_INNER = re.compile(r"(?<=\d)[OQILSBZ]+(?=\d)")
+_MONTH = re.compile(r"JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC")
+
+
+def _readings(key: str) -> set[str]:
+    """The digits a number could be read as: 1O42, L042 and BILL1042 all give 1042 (or 42). Numbers with fewer than
+    three digits say too little to compare this way."""
+    inner = _INNER.sub(lambda m: m.group(0).translate(_READ_AS_DIGIT), key)
+    folded = key.translate(_READ_AS_DIGIT)
+    out = {re.sub(r"\D", "", key), re.sub(r"\D", "", inner), folded if folded.isdigit() else ""}
+    return {r for r in (o.lstrip("0") for o in out) if len(r) >= 3}
+
+
+def _other_month(a: str, b: str) -> bool:
+    """RENT-JAN2026 and RENT-FEB2026 share their digits and are different bills."""
+    ma, mb = _MONTH.findall(a), _MONTH.findall(b)
+    return bool(ma and mb and ma != mb)
+
+
+def _same_number(a: str, b: str) -> bool:
+    """Two different keys that read as the same number: 1O42 and 1042, 1042R and 1042, BILL1042 and 1042."""
+    return bool(a and b and a != b and not _other_month(a, b) and _readings(a) & _readings(b))
+
+
 def _similar_invoice(a: str, b: str) -> bool:
     """77 and 77R, A-77 and 77-B: the same invoice's digits with letters added or dropped."""
-    if not a or not b or a == b:
+    if not a or not b or a == b or _other_month(a, b):
         return False
     da, db = re.sub(r"\D", "", a), re.sub(r"\D", "", b)
     if da and da == db:
@@ -455,17 +602,25 @@ def check_approval_limit(req, ctx):
     return []
 
 
+def _money_out(ctx, vendor_id: str, since: date) -> list[tuple[int, date]]:
+    """Payments and refunds to a vendor since a date."""
+    return [(a, date.fromisoformat(on)) for a, on in ctx.store.q(
+        "SELECT amount_cents, on_date FROM payments WHERE vendor_id = ? AND on_date >= ? ORDER BY id",
+        (vendor_id, since.isoformat()))]
+
+
 def check_split(req, ctx):
     """Several bills just under the limit, close together, that add up to more than it."""
     lim = ctx.policy.approval_limit_cents
-    if req.action != "pay" or req.amount_cents >= lim:
+    if req.action not in ("pay", "refund") or req.amount_cents >= lim:
         return []
     # In a payment file, a vendor with many small bills a week is normal. Only parts that are each a large
     # share of the limit look like one bill cut up to stay under it.
     floor = int(lim * 0.4) if ctx.actor == "run" else 0
     if req.amount_cents < floor:
         return []
-    window = [a for a, on in ctx.store.pay_amounts_since(req.vendor_id, req.on - timedelta(days=ctx.policy.split_window_days))
+    # Refunds go to the vendor's account too, so they count towards the same total.
+    window = [a for a, on in _money_out(ctx, req.vendor_id, req.on - timedelta(days=ctx.policy.split_window_days))
               if abs((req.on - on).days) <= ctx.policy.split_window_days and floor <= a < lim]
     total = sum(window) + req.amount_cents
     if window and total >= lim:
@@ -478,7 +633,7 @@ def check_split(req, ctx):
     if req.amount_cents < near:
         return []
     since = req.on - timedelta(days=ctx.policy.split_lookback_days)
-    spaced = [a for a, on in ctx.store.pay_amounts_since(req.vendor_id, since) if on <= req.on and near <= a < lim]
+    spaced = [a for a, on in _money_out(ctx, req.vendor_id, since) if on <= req.on and near <= a < lim]
     total = sum(spaced) + req.amount_cents
     within_10pct = req.amount_cents >= lim * 0.9 and any(a >= lim * 0.9 for a in spaced)
     if (len(spaced) >= 2 or within_10pct) and total >= lim:
@@ -504,6 +659,31 @@ def check_amount_outlier(req, ctx):
         return [Finding("amount_outlier", P, f"{money(req.amount_cents)} is {req.amount_cents / typical:.1f} times this "
                                              f"vendor's usual {money(typical)}, well outside its normal range",
                         0.75 if z > 8 else 0.55)]
+    return []
+
+
+def check_spend_rise(req, ctx):
+    """Bills that each look ordinary but add up: the 30-day total passes a multiple of the most this vendor has ever
+    been paid in 30 days. Only the bill that crosses the line pauses, so one real busy month asks once."""
+    times = ctx.policy.spend_rise_multiple
+    if req.action != "pay" or not times:
+        return []
+    paid = [(on, a) for a, on in ctx.store.pay_amounts_since(req.vendor_id, date.min) if on <= req.on]
+    earlier = sorted(x for x in paid if (req.on - x[0]).days > 30)
+    if len(earlier) < 4 or (req.on - earlier[0][0]).days < 60:
+        return []  # too little history to say what is usual
+    most = running = first = 0
+    for on, amount in earlier:  # the highest total in any 30 days, ending on each payment
+        running += amount
+        while (on - earlier[first][0]).days > 30:
+            running -= earlier[first][1]
+            first += 1
+        most = max(most, running)
+    before = sum(a for on, a in paid if (req.on - on).days <= 30)
+    total = before + req.amount_cents
+    if before <= times * most < total and total >= ctx.policy.approval_limit_cents // 2:
+        return [Finding("spend_rise", P, f"Takes this vendor to {money(total)} in 30 days. The most it was paid in any "
+                                         f"earlier 30 days is {money(most)}", 0.5)]
     return []
 
 
@@ -597,7 +777,20 @@ def check_refund(req, ctx):
     if refunded + req.amount_cents > paid:
         out.append(Finding("refund_exceeds", B, f"Refunds would total {money(refunded + req.amount_cents)}, more "
                                                 f"than the {money(paid)} originally paid", 0.9))
-    if req.bank_account and norm_account(req.bank_account) not in {p.bank_account for p in original}:
+    waiting = [p for p in original if (ctx.store.execution(p.request_id) or {"status": "executed"})["status"] != "executed"]
+    if waiting:
+        out.append(Finding("refund_unconfirmed", B, f"The bank has not confirmed the payment of invoice "
+                                                    f"{req.invoice_number} (request {waiting[0].request_id}), so there may "
+                                                    "be nothing to refund. Check with the bank first", 0.9))
+    if len(original) > 1:
+        out.append(Finding("refund_ambiguous", P, f"Invoice {req.invoice_number} was paid in {len(original)} payments, so "
+                                                  "which one this refunds isn't certain. Check the amount and the account "
+                                                  "before approving", 0.6))
+    if refunded + req.amount_cents > paid * ctx.policy.refund_review_share:
+        out.append(Finding("refund_large_share", P, f"Refunds of invoice {req.invoice_number} would come to "
+                                                    f"{money(refunded + req.amount_cents)} of the {money(paid)} paid. That "
+                                                    "sends most of the bill to the vendor's account a second time", 0.6))
+    if req.bank_account and norm_account(req.bank_account) not in {norm_account(p.bank_account) for p in original}:
         out.append(Finding("refund_new_account", B, "Refund going to an account the original payment didn't use", 0.9))
     return out
 
@@ -613,10 +806,10 @@ def check_edit(req, ctx):
 
 
 CHECKS = (
-    check_scope, check_burst, check_provenance, check_currency, check_vendor_known, check_fraud_network, check_display_spoof,
-    check_sender, check_invoice_account, check_recent_bank_change, check_po, check_duplicate, check_approval_limit,
-    check_split, check_amount_outlier, check_new_vendor, check_lookalike_vendor,
-    check_bank_change, check_refund, check_edit,
+    check_scope, check_burst, check_provenance, check_currency, check_vendor_known, check_fraud_network,
+    check_display_spoof, check_sender_readable, check_sender, check_invoice_account, check_recent_bank_change,
+    check_po, check_duplicate, check_approval_limit, check_split, check_amount_outlier, check_spend_rise, check_new_vendor,
+    check_lookalike_vendor, check_bank_change, check_refund, check_edit,
 )
 
 

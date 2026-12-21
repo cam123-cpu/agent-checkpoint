@@ -31,6 +31,7 @@ import json
 import os
 import re
 import secrets
+import sqlite3
 import sys
 import threading
 from collections.abc import Callable
@@ -409,7 +410,10 @@ class Registry:
         if cfg.get("publish_head") and isinstance(notifier, WebhookNotifier):
             gw.head_publisher = notifier.publish_head
             gw.publish_head_seconds = 60 * float(cfg.get("publish_head_minutes", 60))
-        gw.recover()  # payments a crash left between the books and the bank
+        try:
+            gw.recover()  # payments a crash left between the books and the bank
+        except (CheckpointError, sqlite3.Error) as exc:  # still opens, so it can be looked at and repaired
+            print(f"warning: {org_id}: {exc}", file=sys.stderr)
         with self._lock:
             self._orgs[org_id] = gw
         return gw

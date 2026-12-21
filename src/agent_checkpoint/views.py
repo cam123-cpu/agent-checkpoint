@@ -11,11 +11,12 @@ from __future__ import annotations
 import csv
 import io
 from collections import Counter
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from .models import ActionRequest
 from .store import last4
 
+_ANSWER = {"paid": "paid it", "not_paid": "did not pay it"}
 _RANK = {"block": 2, "pause": 1, "go": 0}
 
 
@@ -39,6 +40,44 @@ def _status(gw, entry_body: dict) -> str:
                                                                                                     run["status"])
 
 
+def _pays_to(gw, request: dict) -> str:
+    if request["action"] not in ("pay", "refund"):
+        return ""
+    payee = gw._payee(ActionRequest.from_stored(request))
+    return last4(payee) if payee else "Nowhere: no confirmed payment to refund" if request["action"] == "refund" else ""
+
+
+def _first_answer(first: dict | None) -> dict | None:
+    return {"answer": first["answer"], "by": first["by"], "at": first["at"]} if first else None
+
+
+def unconfirmed(gw) -> list[dict]:
+    """Payments the bank never answered for. Two people record what the bank says."""
+    out = []
+    for p in gw.unconfirmed():
+        r = p["request"] or {}
+        out.append({"request_id": p["request_id"], "at": p["at"], "action": r.get("action", ""),
+                    "vendor_name": _vendor_name(gw, r["vendor_id"]) if r else "", "invoice_number": r.get("invoice_number", ""),
+                    "amount_cents": r.get("amount_cents", 0), "currency": r.get("currency", "USD"),
+                    "agent_id": r.get("agent_id", ""), "first_answer": _first_answer(p["first_answer"])})
+    return out
+
+
+def releases(gw, limit: int = 50) -> list[dict]:
+    """Signed releases still counted as paid in the books, newest first, and whether one can be voided yet."""
+    now = gw.clock()
+    out = []
+    for r in gw.org.store.releases():
+        live = [x for x in r["lines"] if not x["void"]]
+        out.append({"run_id": r["run_id"], "issued_at": r["issued_at"], "issued_by": r["issued_by"],
+                    "expires_at": r["expires_at"], "expired": datetime.fromisoformat(r["expires_at"]) < now,
+                    "lines_void": len(r["lines"]) - len(live),
+                    "amount_cents": sum(x["amount_cents"] for x in live),
+                    "lines": [{k: x[k] for k in ("line", "vendor_name", "invoice_number", "amount_cents")} for x in live],
+                    "first_answer": _first_answer(gw.org.store.first_answer(r["run_id"]))})
+    return out[:limit]
+
+
 def tickets(gw) -> list[dict]:
     gw.expire()
     out = []
@@ -48,14 +87,14 @@ def tickets(gw) -> list[dict]:
         vendor = gw.org.store.vendor(r["vendor_id"])
         out.append({
             "ticket_id": t["ticket_id"], "request_id": t["request_id"], "created_at": t["created_at"],
-            "expires_at": t["expires_at"], "needed": t["needed"], "approved_by": [a["by"] for a in t["approvals"]],
+            "expires_at": t["expires_at"], "needed": gw.needed_now(t), "approved_by": [a["by"] for a in t["approvals"]],
             "action": r["action"], "vendor_id": r["vendor_id"], "vendor_name": _vendor_name(gw, r["vendor_id"]),
             "amount_cents": r["amount_cents"], "currency": r["currency"], "agent_id": r["agent_id"],
             "invoice_number": r["invoice_number"], "po_number": r["po_number"], "memo": r["memo"][:200],
             "requested_by": r["instructed_by"], "risk": decision.get("risk", 0),
             "reasons": [f["message"] for f in t["findings"] if f["verdict"] != "go"],
             "account_on_file": last4(vendor.bank_account) if vendor else "",
-            "pays_to": last4(gw._payee(ActionRequest.from_stored(r))) if r["action"] in ("pay", "refund") else "",
+            "pays_to": _pays_to(gw, r),
             "account_on_invoice": last4(r["bank_account_on_invoice"]) if r["bank_account_on_invoice"] else "",
             "new_account": last4(r["bank_account"]) if r["action"] == "change_bank" else "",
             "phone_on_file": vendor.phone if vendor else "",
@@ -161,7 +200,16 @@ def audit(gw, limit: int = 100) -> dict:
             "line_outcome": lambda: f"{b.get('by', '')} marked line {b.get('line', '')} as {b.get('outcome', '')}",
             "miss_reported": lambda: (f"{b.get('by', '')} recorded fraud that got through: "
                                       f"${b.get('amount_cents', 0) / 100:,.2f}"),
-            "execution_failed": lambda: "payment rail refused the receipt",
+            "execution_failed": lambda: ("not paid, confirmed with the bank" if b.get("confirmed_with_bank_by")
+                                         else "payment rail refused the receipt"),
+            "bank_answer": lambda: (f"{b.get('by', '')} says the bank {_ANSWER.get(b.get('answer'), '')}; "
+                                    "waiting for a second person"),
+            "bank_confirmed": lambda: f"{' and '.join(b.get('by', []))} confirmed the bank {_ANSWER.get(b.get('answer'), '')}",
+            "answers_differ": lambda: f"{b.get('first_by', '')} and {b.get('second_by', '')} disagreed, so nothing changed",
+            "release_void_asked": lambda: (f"{b.get('by', '')} says {len(b.get('lines', []))} released lines were never "
+                                           "sent; waiting for a second person"),
+            "release_voided": lambda: (f"{' and '.join(b.get('by', []))} voided {len(b.get('lines', []))} released lines "
+                                       f"(${b.get('amount_cents', 0) / 100:,.2f}) that were never sent"),
             "execution_unknown": lambda: "payment rail did not confirm; check with the bank before paying again",
             "payment_run_checked": lambda: (
                 f"{b.get('by', 'someone')} checked a payment file: "
@@ -190,6 +238,7 @@ def vendors(gw) -> list[dict]:
     return [{"vendor_id": v.vendor_id, "name": v.name, "account_on_file": last4(v.bank_account),
              "email_domains": list(v.email_domains), "phone": v.phone,
              "bank_changed_on": v.bank_changed_on.isoformat() if v.bank_changed_on else "",
+             "bank_confirmed_by_call": gw.org.store.confirmed_by_call(v),
              "contact_changed_on": v.contact_changed_on.isoformat() if v.contact_changed_on else "",
              "pending_contact_change": change(v),
              "payments": count[v.vendor_id], "paid_cents": paid[v.vendor_id]} for v in gw.org.store.vendors()]

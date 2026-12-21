@@ -190,3 +190,11 @@ def test_concurrent_lookups_on_the_shared_connection_do_not_interleave(tmp_path)
         return intel.account_reports("US123") + intel.domain_reports("bad.example") + intel.account_reports(f"US9{i}")
     with ThreadPoolExecutor(64) as ex:
         assert set(ex.map(look, range(3000))) == {2}
+
+
+def test_a_vendors_own_sub_domain_is_never_reported(gw, intel):
+    """mail.vendor.com belongs to the vendor: listing it would block the real vendor's mail for every company."""
+    sender = {"source": "email", "identity": "billing@mail.acmesupplies.com"}
+    d = gw.submit(pay(amount=12_000_00, po="PO-BIG", instructed_by=sender), agent_id="ap")
+    gw.resolve(d.ticket_id, "cfo@acme.com", False, fraud=True)
+    assert intel.domain_reports("mail.acmesupplies.com") == 0

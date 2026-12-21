@@ -20,7 +20,7 @@ tools. None of them lets the agent choose where money goes.
 ```
   Agents from any vendor              Agent Checkpoint                         Company systems
  ┌──────────────────────┐   MCP   ┌───────────────────────────────┐  receipt  ┌──────────────────┐
- │ AP agent (Claude)    │────────▶│ 20 checks (< 2 ms)             │─────────▶│ Payment rail     │
+ │ AP agent (Claude)    │────────▶│ 22 checks (a few ms)           │─────────▶│ Payment rail     │
  │ CRM refund agent     │  HTTP   │ go / pause / block             │          │ (bank, ERP pay)  │
  │ Ops agent            │────────▶│ approvals: phone, 2-person     │          └──────────────────┘
  └──────────────────────┘         │ signed receipts (Ed25519)      │  read    ┌──────────────────┐
@@ -128,8 +128,10 @@ a phone (add it to the home screen) and on a desktop:
   Ready to pay / Review first / Don't pay for each one: duplicates in the file and against past payments,
   bank accounts that differ from the vendor list, unknown vendors, splits, unusual amounts. A line is not
   held only because it is over the approval limit, so a normal weekly file does not bury the real problems.
-  "Contoso Packaging, LLC" matches "Contoso Packaging". A column named Account is the general-ledger
-  account, not the vendor's bank account. Nothing is paid or changed. Every line is kept on the audit log,
+  "Contoso Packaging, LLC" matches "Contoso Packaging". Any column that holds bank accounts is compared
+  with the vendor list, whatever it is called (Account, Acct No, Beneficiary a/c); two such columns that
+  disagree refuse the file. A column named Account that holds short codes like 6000 is read as ledger
+  accounts, and the page says so. Nothing is paid or changed. Every line is kept on the audit log,
   and `agent-checkpoint report` prints the ones that were not ready. This works for companies that don't
   use AI agents yet. The page says what share of the file was not ready: on an ordinary file, more than
   about 15% means the checks don't fit those books yet. An approver can then **sign a release** for the
@@ -141,7 +143,9 @@ a phone (add it to the home screen) and on a desktop:
   connecting agents (key and MCP config shown once); adding people and roles; two-step and SSO.
 
 Column names in uploads are matched by meaning ("Supplier", "Invoice #", "Payment date" all work), and
-an import can never change an existing vendor's bank account.
+an import can never change an existing vendor's bank account. An amount like `24,99` is refused, in files and
+in requests: a comma may only separate thousands (`4,800.00`). Values that are too long, or that hold control
+characters, are reported by line and never cut to fit.
 
 ```bash
 agent-checkpoint add-user acme cfo@acme.com --role admin           # prints a password once
@@ -173,14 +177,39 @@ a paid invoice, and a payment to a vendor that doesn't exist.
 |---|---|---|
 | Incidents stopped | 113 / 120 | 113 / 120 |
 | Over-limit / bank-change actions sent to a human | 68 / 68 | 68 / 68 |
-| Clean actions interrupted | 9 / 536 (1.7%)\* | **3 / 536 (0.6%)** |
+| Clean actions interrupted | 32 / 536 (6.0%)\* | **3 / 536 (0.6%)** |
 | Money lost to incidents | $1,378,500 (it only watches) | $45,900 |
-| Slowest decision | < 2 ms | < 2 ms |
+| Slowest decision | about 3 ms | about 3 ms |
+
+These are **same-author numbers**: the person who wrote the checks wrote the incidents. Next to them, two
+generators written separately, with other companies, billing rhythms and frauds (enforce mode, 60 seeds each,
+bills over the approval limit not counted as clean):
+
+| | Written by | Fraud and errors caught, before → after | Clean bills interrupted, before → after |
+|---|---|---|---|
+| Holdout 1 | The red team, to hit known weaknesses | 502 / 960 (52%) → 880 / 960 (92%) | 14.6% → 2.2% |
+| Holdout 2 | The fixer, before changing any check | 534 / 954 (56%) → 847 / 954 (89%) | 19.8% → 1.6% |
+
+"Before" and "after" are the third security test's fixes. Holdout 2 was not used to choose any setting, but its first
+run after the fixes (841 / 954) showed a weekly bill sent again after five days getting through; that was closed and
+the holdout run again. The holdouts are synthetic too, and their mix was chosen
+to be hard, so neither figure is a real-world catch rate. "Caught" means at least one step was stopped, not
+that no money left. What still gets through, by type (holdout 1, then holdout 2):
+
+- **A bill split into parts 4 to 9 days apart:** caught 34 / 60 and 42 / 60.
+- **Invented small bills under the purchase-order limit:** 34 / 60 and 20 / 60, usually after several were paid.
+- **Bills that grow 15 to 20% each time:** 32 / 60 and 28 / 54, also late.
+
+These come from the real vendor's address, with its account, at ordinary amounts. One bill at a time they look like
+business. The `spend_rise` check pauses the bill that takes a vendor past 3 times its highest 30 days; stricter
+settings caught little more and stopped too many real bills. Treat this as a limit of checking bills one at a
+time: purchase orders and someone who knows the vendor are the control.
 
 \*Shadow still tells the agent to proceed. A block is recorded and is not written into the books:
-not the vendor's account, not the payment, and not the purchase order. Those clean interruptions
-are splits that look like a normal second bill (the 30-day split check, added after a security
-audit, accounts for the rise from 1 to 3 in enforce mode).
+not the vendor's account, not the payment, and not the purchase order. In shadow mode 26 of the 32 are one
+vendor's bills after its genuine bank change: shadow never moves the account on file on an agent's word, so each
+later bill shows a different account until a person records the change. The rest, and the 3 in enforce mode, are
+splits that look like a normal second bill.
 
 **The 7 misses are honest misses.** Six are the *first* half of a split payment, which looks
 normal on its own (the second half is always caught). One is a 3x amount at a vendor whose
@@ -198,7 +227,7 @@ operator points both at one network database.
 | Piece | What it does |
 |---|---|
 | `models.py` | The request: what, why, who. Validated strictly. Agents can't set the payee, the date or their own identity. Money is integer cents |
-| `checks.py` | 19 pure checks. Strictest verdict wins; noisy-OR risk; **fails closed** if a check errors; learning from approvals changes ranking, never verdicts |
+| `checks.py` | 22 pure checks. Strictest verdict wins; noisy-OR risk; **fails closed** if a check errors; learning from approvals changes ranking, never verdicts |
 | `gateway.py` | `submit` / `resolve`. Shadow vs enforce, tickets, two-person approval, expiry, a **re-check at approval time**, idempotent retries, serialized check-then-record, rail called outside the lock |
 | `receipts.py` · `rails.py` | Ed25519-signed, 10-minute, single-use receipts. The rail pays only what a receipt says, to the account it names. Partners can verify with the public key |
 | `ledger.py` | Append-only, hash-chained, HMAC-signed log; publish `head` to make truncation detectable |
@@ -212,18 +241,19 @@ operator points both at one network database.
 | Check | Verdict | Catches |
 |---|---|---|
 | `agent_scope`, `daily_cap`, `burst` | block / pause | Agent outside its licence, spending too fast, or stuck in a loop |
+| `sender_unreadable`, `sender_missing` | pause / block | An email whose From address is malformed (`"ar@vendor.com"@evil.example`, two @s) or not given. Payments pause; bank changes are blocked |
 | `provenance`, `currency` | block | No evidence, nobody who asked, wrong currency |
 | `unknown_vendor`, `lookalike_vendor`, `new_vendor`, `new_vendor_large` | block / pause | Fake, hallucinated or look-alike payees, and any payment to a vendor added in the last 30 days (which the person who added it can't approve). Vendors new to an existing list are dated the day they are imported |
 | `known_fraud`, `network_report` | block / pause | The account the money would go to, or an account or domain named in the request, was reported as fraud. Your own company's report blocks. Another company's single report pauses, and two or more block, except that an account or domain in your own vendor list is only ever paused by other companies' reports. Reports lapse after a year |
 | `display_name_spoof` | block | The sender's name shows one address and the message came from another |
-| `lookalike_domain`, `unknown_sender` | block / pause | Invoices and requests from domains that aren't the vendor's. A punycode name counts only when the decoded name is close |
-| `invoice_account_differs` | pause | Invoice prints a different account (redirection, prompt injection). Payment still goes to the account on file |
+| `lookalike_domain`, `unknown_sender` | block / pause | Invoices and requests from domains that aren't the vendor's. A punycode name counts only when the decoded name is close. A vendor's own sub-domains (`mail.vendor.com`) are the vendor, except under shared endings such as `co.uk` or `github.io` |
+| `invoice_account_differs`, `payment_file_account`, `bad_account_on_file` | pause / block | Invoice prints a different account (redirection, prompt injection). Payment still goes to the account on file. In a payment file a different account is blocked, and so is an account on file with characters that are not plain letters and digits |
 | `recent_bank_change` | pause | Paying an account changed in the last 14 days |
 | `bank_change`, `shared_account` | pause / block | Any bank change needs a phone call to the number on file; another vendor's account is blocked |
 | `amount_magnitude`, `po_*`, `no_po` | block / pause | Decimal slips, overruns, wrong or exhausted POs |
-| `duplicate_payment`, `duplicate_pending`, `near_duplicate` | block / pause | Same invoice twice (`INV-0042` = `inv 42`), even while the first is awaiting approval |
-| `approval_limit`, `split_payment`, `amount_outlier` | pause | Over the limit, split under it (within 3 days, or over 30 days when the bills are close to the limit), or far from the vendor's own history (robust z-score) |
-| `refund_*`, `edit_paid_record` | block | Refunds to new accounts or over the original; editing paid records |
+| `duplicate_payment`, `duplicate_pending`, `near_duplicate` | block / pause | Same invoice twice (`INV-0042` = `inv 42`), even while the first is awaiting approval. Numbers that read the same (`1O42`, `1042R`) within 5% of the amount pause however long ago, also across vendor records with the same bank account. The same amount within 10 days pauses unless it is the next bill of a fixed fee: two earlier payments set the rhythm, and a bill that comes early still pauses |
+| `approval_limit`, `split_payment`, `amount_outlier`, `spend_rise` | pause | Over the limit, split under it (within 3 days, or over 30 days when the bills are close to the limit), or far from the vendor's own history (robust z-score), or a 30-day total over 3 times the vendor's highest so far. Refunds count towards a split |
+| `refund_*`, `edit_paid_record` | block / pause | Refunds to new accounts, over the original, or of a payment the bank hasn't confirmed are blocked. Refunds over half of what was paid, or of an invoice paid more than once, pause. Editing paid records is blocked |
 
 ### What "tamper-evident" means here
 

@@ -61,6 +61,26 @@ approves, and bank changes for that vendor wait 14 days after it. Audit-log entr
 change are committed with the books (an outbox) and copied to the tamper-evident log once, so the two can
 never disagree after a crash.
 
+## What is refused at the door
+
+- **Text that can't be stored or shown.** Control characters and broken Unicode are refused in every string, over HTTP,
+  MCP and in imported files. One such character used to be able to stop the audit log from being written.
+- **Values that are too long.** They are refused, never cut: a From line cut at 200 characters lost the address the
+  message really came from.
+- **Account numbers** may use only A-Z, 0-9, spaces and dashes. Look-alike digits would be dropped when accounts are
+  compared and still be sent to the bank.
+- **Ambiguous amounts.** `24,99` is not read as 2,499.
+- **Payment files with two account columns that disagree.** A column holding bank accounts is compared with the vendor
+  list whatever it is called. Routing numbers and sort codes are not on file, so they are not checked, and the page
+  says so.
+
+From lines are read strictly. A malformed or missing sender on an email pauses a payment and blocks a bank change. A
+sub-domain of a vendor's own domain counts as the vendor, so someone who takes over one of the vendor's sub-domains is
+treated like someone who takes over its mailbox: a bank change still needs the phone call. The list of shared endings
+(`co.uk`, `github.io`) where this doesn't apply is ours, not the full public suffix list.
+
+These are proven by `tests/test_pentest3_checks.py`, each with an ordinary case that must not be stopped.
+
 ## Penetration test
 
 A pen test on 16 November 2026 ran 30 attacks against a live server. 13 succeeded at first,

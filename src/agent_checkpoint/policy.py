@@ -43,6 +43,8 @@ class Policy:
     split_window_days: int = 3
     split_lookback_days: int = 30              # ...and bills near the limit (see check_split), this far back
     split_near_limit: float = 0.75
+    refund_review_share: float = 0.5             # refunds over this share of what was paid: a person looks
+    spend_rise_multiple: float = 3.0             # 30-day total over this many times the vendor's highest so far (0: off)
     outlier_z: float = 4.0
     outlier_min_history: int = 8
     new_vendor_days: int = 30
@@ -65,6 +67,10 @@ class Policy:
             raise ValueError("mode must be shadow or enforce")
         if self.dual_approval_cents < self.approval_limit_cents:
             raise ValueError("dual_approval_cents must be at least approval_limit_cents")
+        if not 0 < self.refund_review_share <= 1:
+            raise ValueError("refund_review_share must be over 0 and at most 1")
+        if self.spend_rise_multiple and self.spend_rise_multiple < 1:
+            raise ValueError("spend_rise_multiple must be 0 (off) or at least 1")
         # One person, one identity: "Bob@Acme.com" and "bob@acme.com" must not count as two approvers.
         object.__setattr__(self, "approvers", tuple(dict.fromkeys(norm_person(a) for a in self.approvers if norm_person(a))))
 

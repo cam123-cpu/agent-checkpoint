@@ -68,7 +68,7 @@
   const VERDICT = { block: "Blocked", pause: "Needs approval", go: "Allowed" };
   const STATUS = {
     done: "Done", observed: "Recorded only", waiting: "Waiting for approval", approved: "Approved",
-    rejected: "Rejected", expired: "Expired", blocked: "Blocked",
+    rejected: "Rejected", expired: "Expired", blocked: "Blocked", failed: "Not paid", "not confirmed": "Not confirmed by the bank",
   };
   const ACTION = { pay: "Payment", change_bank: "Bank change", refund: "Refund", edit_record: "Record edit" };
   const verdictTag = (v) => h("span", { class: "verdict " + v, text: VERDICT[v] || v });
@@ -422,14 +422,63 @@
   }
 
   // ---------- approvals ----------
+  function twoPeople(out) {
+    if (out.status === "needs_second_person") return "Recorded. A second person has to say the same before anything changes.";
+    if (out.status === "answers_differ") return "The two answers differ, so nothing changed. Check with the bank and both answer again.";
+    return null;
+  }
+
+  function unconfirmedPanel(rows, canDecide) {
+    const list = h("ul", { class: "slips", "aria-label": "Payments not confirmed" });
+    for (const p of rows) {
+      const status = h("p", { class: "notice error", role: "alert", hidden: true });
+      const note = h("textarea", { id: "bank-note-" + p.request_id, maxlength: "500", rows: "2" });
+      const paid = h("button", { type: "button" }, "The bank paid it");
+      const not = h("button", { type: "button", class: "danger" }, "The bank did not pay it");
+      const answer = async (isPaid) => {
+        status.hidden = true;
+        paid.disabled = not.disabled = true;
+        try {
+          const out = await api.post("unconfirmed/" + encodeURIComponent(p.request_id), { paid: isPaid, note: note.value });
+          toast(twoPeople(out) || (isPaid ? "Recorded as paid" : "Recorded as not paid. The invoice can be paid again."));
+          render();
+        } catch (e) {
+          status.textContent = e.message;
+          status.hidden = false;
+          paid.disabled = not.disabled = false;
+        }
+      };
+      paid.addEventListener("click", () => answer(true));
+      not.addEventListener("click", () => answer(false));
+      const first = p.first_answer;
+      const mine = first && first.by === state.me.email.toLowerCase();
+      list.append(h("li", { class: "slip" },
+        h("div", { class: "slip-body" },
+          h("div", { class: "slip-head" },
+            h("div", {}, h("h3", { class: "slip-vendor", text: p.vendor_name }),
+              h("p", { class: "slip-what", text: (ACTION[p.action] || p.action) + " for invoice " + p.invoice_number + ", sent " + new Date(p.at).toLocaleString("en-US") + "." })),
+            h("p", { class: "slip-amount", text: money(p.amount_cents, p.currency) })),
+          first ? h("p", { text: first.by + " says the bank " + (first.answer === "paid" ? "paid it." : "did not pay it.") + (mine ? " Someone else has to say the same." : "") }) : null),
+        h("div", { class: "stub" }, canDecide ? [
+          h("div", {}, h("label", { for: note.id, text: "Who at the bank you asked, and their reference (saved in the audit log)" }), note),
+          h("div", { class: "stub-actions" }, paid, not), status,
+        ] : h("p", { class: "muted", text: "Waiting for two approvers." }))));
+    }
+    return h("section", {},
+      h("h2", { text: count(rows.length, "payment is", "payments are") + " not confirmed" }),
+      h("p", { class: "lede", text: "The bank didn't answer, so the money may or may not have moved. The invoice can't be paid again until two people have asked the bank and given the same answer." }),
+      list);
+  }
+
   async function renderApprovals() {
-    const { tickets } = await api.get("tickets");
+    const { tickets, unconfirmed } = await api.get("tickets");
     state.waiting = tickets.length;
     const nav = document.querySelector('nav.tabs a[href="#approvals"]');
     if (nav) nav.replaceChildren("Approvals", tickets.length ? h("span", { class: "count", text: " (" + tickets.length + ")" }) : "");
     const canDecide = state.me.role === "admin" || state.me.role === "approver";
+    const open = unconfirmed && unconfirmed.length ? unconfirmedPanel(unconfirmed, canDecide) : null;
     if (!tickets.length) {
-      return [h("h1", { text: "Approvals" }), h("div", { class: "empty" },
+      return [h("h1", { text: "Approvals" }), open, h("div", { class: "empty" },
         h("p", { text: "Nothing is waiting for you." }),
         h("p", { class: "muted", text: "When an agent asks for something that needs a person, it appears here with the reasons. Agents wait until you decide." }))];
     }
@@ -440,6 +489,7 @@
       h("p", { class: "lede", text: "Highest risk first. Approving lets the agent's action go ahead. Rejecting stops it, and the agent is told not to try again." }),
       canDecide ? null : h("p", { class: "notice", text: "Your role can view these but not decide on them." }),
       list,
+      open,
     ];
   }
 
@@ -728,7 +778,8 @@
       body.append(h("tr", {},
         h("td", {}, h("strong", { text: v.name }), h("div", { class: "muted", text: v.vendor_id }), waiting),
         h("td", { text: v.account_on_file }), h("td", { text: v.email_domains.join(", ") || "None" }),
-        h("td", { text: v.bank_changed_on ? dateText(v.bank_changed_on) : "Never" }),
+        h("td", {}, v.bank_changed_on ? dateText(v.bank_changed_on) : "Never",
+          v.bank_changed_on && v.bank_confirmed_by_call === false ? h("div", { class: "muted", text: "No call recorded. Check it with the vendor." }) : null),
         h("td", { class: "num", text: String(v.payments) }), h("td", { class: "num", text: money(v.paid_cents) }),
         h("td", {}, actions)), panel);
     }
@@ -1038,8 +1089,33 @@
   const RUN = { go: "Ready to pay", pause: "Review first", block: "Don't pay" };
   const runTag = (v) => h("span", { class: "verdict " + v, text: RUN[v] });
 
+  function releasesPanel(rows, canRun) {
+    const live = rows.filter((r) => r.lines.length);
+    if (!live.length) return null;
+    return h("section", { class: "panel" },
+      h("h2", { text: "Signed releases" }),
+      h("p", { class: "small muted", text: "Released lines count as paid, so the same invoice can't be paid again. If your bank never sent a release, two people can void it once it has expired." }),
+      h("table", { class: "statement" }, h("tbody", {}, live.map((r) => {
+        const btn = canRun && r.expired ? h("button", { type: "button", class: "secondary" }, "Never sent") : null;
+        if (btn) btn.addEventListener("click", async () => {
+          btn.disabled = true;
+          try {
+            const out = await api.post("payment-run/" + r.run_id + "/void", {});
+            toast(twoPeople(out) || "Release voided. Its invoices can be paid again.");
+            render();
+          } catch (e) { toast(e.message); btn.disabled = false; }
+        });
+        return h("tr", {},
+          h("td", {}, "Signed " + new Date(r.issued_at).toLocaleString("en-US") + " by " + r.issued_by,
+            h("div", { class: "muted", text: count(r.lines.length, "line", "lines") + (r.expired ? ", expired" : ", usable until " + new Date(r.expires_at).toLocaleString("en-US")) }),
+            r.first_answer ? h("div", { class: "muted", text: r.first_answer.by + " says it was never sent. Someone else has to say the same." }) : null),
+          h("td", { class: "num", text: money(r.amount_cents) }), h("td", {}, btn));
+      }))));
+  }
+
   async function renderPaymentRun() {
     const canRun = state.me.role === "admin" || state.me.role === "approver";
+    const signed = window.CHECKPOINT_DEMO ? [] : (await api.get("releases")).releases;
     const results = h("div", {});
     const input = h("input", { type: "file", id: "run-file", accept: ".csv,text/csv", disabled: !canRun });
     const go = h("button", { type: "button", disabled: !canRun }, "Check this payment run");
@@ -1067,6 +1143,7 @@
         h("div", { class: "row" }, go, sampleBtn),
         canRun ? null : h("p", { class: "muted", text: "Admins and approvers can check payment runs." })),
       results,
+      releasesPanel(signed, canRun),
     ];
   }
 
@@ -1096,7 +1173,9 @@
       try {
         const doc = await api.post("payment-run/" + r.run_id + "/release", {});
         save(JSON.stringify(doc, null, 2) + "\n", "application/json", r.run_id + "-release.json");
-        relNote.textContent = "Signed. Send the release with the file to whoever releases payments. If their system checks it, "
+        const less = ready - doc.body.release.length;
+        relNote.textContent = (less > 0 ? count(less, "ready line is", "ready lines are") + " now held, because the books changed after this check. Check the file again to see why. " : "")
+          + "Signed for " + count(doc.body.release.length, "line", "lines") + ". Send the release with the file to whoever releases payments. If their system checks it, "
           + "only the ready lines go, and only to the accounts on file. Held lines stay held.";
         relNote.hidden = false;
         rel.textContent = "Release signed";

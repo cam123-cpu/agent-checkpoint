@@ -14,13 +14,16 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Protocol
 
-from .receipts import ReceiptError, Verifier
+from .receipts import AlreadyUsed, ReceiptError, Verifier
 from .store import Store, norm_account
 
 
 class Rail(Protocol):
     def execute(self, receipt: dict, *, payee_account: str, amount_cents: int, now: datetime) -> str:
-        """Move the money. Return a transfer id. Raise ReceiptError if anything doesn't match."""
+        """Move the money. Return a transfer id.
+
+        Raise ReceiptError only when it is certain nothing moved. Raise AlreadyUsed when the receipt or request was
+        used before (the first use may have paid). Any other exception means the outcome is unknown."""
 
 
 class SandboxRail:
@@ -37,5 +40,5 @@ class SandboxRail:
         if body["amount_cents"] != amount_cents:
             raise ReceiptError("amount does not match the receipt")
         if not self.store.record_transfer(body["receipt_id"], body["request_id"], receipt, now):
-            raise ReceiptError("receipt (or request) was already used")
+            raise AlreadyUsed("receipt (or request) was already used")
         return body["receipt_id"]

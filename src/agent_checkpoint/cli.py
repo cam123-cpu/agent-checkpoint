@@ -12,6 +12,8 @@
     agent-checkpoint serve --dev                  (plain HTTP on localhost for development only)
     agent-checkpoint mcp                          (reads CHECKPOINT_AGENT_KEY; --url for a remote checkpoint)
     agent-checkpoint tickets acme | approve acme T-... --as cfo@acme.com [--callback-verified] | reject ...
+    agent-checkpoint unconfirmed acme | confirm-payment acme R1 paid|not-paid --as cfo@acme.com   (two people)
+    agent-checkpoint releases acme | void-release acme run-... --as cfo@acme.com [--lines 2,5]   (two people)
     agent-checkpoint report acme [--since 2026-10-01] | verify acme [--expect HEAD] | head acme | publish-head acme
     agent-checkpoint public-key acme
     agent-checkpoint fraud-reports [--org acme] | withdraw-fraud-report acme --account ... | --domain ...
@@ -230,6 +232,45 @@ def cmd_resolve(args, approve: bool) -> int:
     return 0
 
 
+def _two_people(out: dict) -> int:
+    print(json.dumps(out, indent=2))
+    if out["status"] == "needs_second_person":
+        print("Recorded. A second approver has to say the same before anything changes.", file=sys.stderr)
+    elif out["status"] == "answers_differ":
+        print("The two answers differ, so nothing changed. Check with the bank and both answer again.", file=sys.stderr)
+    return 0
+
+
+def cmd_unconfirmed(args) -> int:
+    from .views import unconfirmed
+    for p in unconfirmed(_registry(args).gateway(args.org)):
+        first = p["first_answer"]
+        print(f"{p['request_id']}  {p['action']} {p['vendor_name']} {p['invoice_number']} {p['amount_cents'] / 100:,.2f}  "
+              f"sent {p['at'][:16]}" + (f"  {first['by']} says {first['answer'].replace('_', ' ')}" if first else ""))
+    return 0
+
+
+def cmd_confirm_payment(args) -> int:
+    return _two_people(_registry(args).gateway(args.org).confirm_with_bank(args.request, args.as_, args.answer == "paid",
+                                                                           args.note))
+
+
+def cmd_releases(args) -> int:
+    from .views import releases
+    for r in releases(_registry(args).gateway(args.org)):
+        first = r["first_answer"]
+        print(f"{r['run_id']}  {len(r['lines'])} lines  {r['amount_cents'] / 100:,.2f}  signed by {r['issued_by']}  "
+              f"{'expired' if r['expired'] else 'usable until'} {r['expires_at'][:16]}"
+              + (f"  {r['lines_void']} void" if r["lines_void"] else "")
+              + (f"  {first['by']} says it was never sent" if first else ""))
+    return 0
+
+
+def cmd_void_release(args) -> int:
+    lines = [int(n) for n in args.lines.split(",")] if args.lines else None
+    return _two_people(_registry(args).gateway(args.org).void_release(args.run, args.as_, lines, args.note))
+
+
 def _write_out(path: str, doc: dict) -> None:
     text = json.dumps(doc, indent=2)
     if path in ("", "-"):
@@ -300,7 +341,7 @@ def cmd_verify_release(args) -> int:
                 with open(args.used, encoding="utf-8") as f:
                     used = {line.strip() for line in f if line.strip()}
             out = check_release(body, data, ins, used)
-            if out["ok"] and args.used:
+            if args.used and out["release_lines"]:  # any line released uses it up, even if others didn't match
                 with open(args.used, "a", encoding="utf-8") as f:
                     f.write(body["release_id"] + "\n")
     except ReleaseError as exc:
@@ -376,6 +417,15 @@ def cmd_doctor(args) -> int:
         ok, why = gw.org.ledger.verify()
         print(("ok  " if ok else "FIX ") + f" {org}: audit log {why}")
         problems += not ok
+        waiting = len(gw.unconfirmed())
+        if waiting:
+            problems += 1
+            print(f"FIX  {org}: {waiting} payment(s) the bank never confirmed. Ask the bank, then confirm-payment.")
+        silent = [v.name for v in gw.org.store.vendors() if v.bank_changed_on and not gw.org.store.confirmed_by_call(v)]
+        if silent:
+            problems += 1
+            print(f"FIX  {org}: bank account changed with no recorded call (an older version did this in shadow mode). "
+                  "Check these with the vendor: " + ", ".join(silent[:10]))
         print(f"ok   {org}: mode {gw.org.policy.mode}" if gw.org.policy.mode == "shadow" else
               f"note {org}: mode enforce. Agents' actions are stopped, not only reported.")
         pending = [u["email"] for u in reg.accounts().users(org) if u["role"] == "admin" and not u["disabled"]
@@ -483,6 +533,18 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("release", help="sign which lines of a checked payment file may be released")
     s.add_argument("org"); s.add_argument("run"); s.add_argument("--as", dest="as_", required=True)
     s.add_argument("--out", default="-"); s.set_defaults(fn=cmd_release)
+    s = sub.add_parser("releases", help="signed releases that count as paid in the books")
+    s.add_argument("org"); s.set_defaults(fn=cmd_releases)
+    s = sub.add_parser("void-release", help="an expired release was never sent; two approvers have to say so")
+    s.add_argument("org"); s.add_argument("run"); s.add_argument("--as", dest="as_", required=True)
+    s.add_argument("--lines", default="", help="only these lines, e.g. 2,5 (default: all)")
+    s.add_argument("--note", default=""); s.set_defaults(fn=cmd_void_release)
+    s = sub.add_parser("unconfirmed", help="payments the bank never answered for")
+    s.add_argument("org"); s.set_defaults(fn=cmd_unconfirmed)
+    s = sub.add_parser("confirm-payment", help="what the bank says about an unconfirmed payment; two approvers have to agree")
+    s.add_argument("org"); s.add_argument("request"); s.add_argument("answer", choices=["paid", "not-paid"])
+    s.add_argument("--as", dest="as_", required=True); s.add_argument("--note", default="")
+    s.set_defaults(fn=cmd_confirm_payment)
     s = sub.add_parser("allowed-accounts", help="sign the locked list of vendor accounts, for a bank to check")
     s.add_argument("org"); s.add_argument("--as", dest="as_", required=True); s.add_argument("--out", default="-")
     s.set_defaults(fn=cmd_allowed_accounts)
@@ -490,7 +552,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("document"); s.add_argument("--public-key", required=True)
     s.add_argument("--file", help="the payment file that was checked"); s.add_argument("--instructions",
                    help="CSV of what will be sent: amount, account[, vendor_id]")
-    s.add_argument("--used", help="file of release ids already used (appended on success)")
+    s.add_argument("--used", help="file of release ids already used (added to when any line is released)")
     s.add_argument("--min-version", type=int, default=0, help="newest allowed-accounts version already seen")
     s.set_defaults(fn=cmd_verify_release)
     s = sub.add_parser("mark-line", help="record what a line really was: fraud, error or fine")

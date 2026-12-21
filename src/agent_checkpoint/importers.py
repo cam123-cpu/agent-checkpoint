@@ -10,6 +10,10 @@ Rules that keep imports from becoming a way around the checkpoint:
   call (pen test PT-16). The phone and the domains are what that call and the sender check trust.
   A file that omits those columns leaves them as they are.
 - Bad rows are reported by line number and skipped; good rows go in together, in one transaction.
+- A column that looks like bank accounts is never ignored without a word. In a payment file that account is
+  where the bank will send the money, whatever the column is called: it is compared with the account on
+  file, and a file with two different account columns is refused.
+- Nothing is cut to fit. A value that is too long or holds control characters is reported by line.
 - Dates like 03/04/2026 are ambiguous. The person picks month-first or day-first; anything that
   doesn't parse is reported, never guessed.
 """
@@ -23,7 +27,7 @@ import re
 from datetime import date, datetime
 
 from .checks import _norm_name
-from .models import parse_amount
+from .models import MAX_LENGTH, check_account, check_text, parse_amount
 from .store import Payment, PurchaseOrder, Store, Vendor, norm_account, norm_invoice
 
 MAX_ROWS = 5000
@@ -33,7 +37,12 @@ FIELDS = {
                   "payee id", "id"],
     "name": ["name", "vendor name", "supplier name", "vendor", "supplier", "payee", "company"],
     "bank_account": ["bank account", "bank_account", "account number", "iban", "account no", "bank account number",
-                     "beneficiary account", "payee account", "pay to account"],
+                     "beneficiary account", "payee account", "pay to account", "account #", "account num", "acct no", "acct #",
+                     "acct number", "acct num", "bank acct", "bank a/c", "beneficiary a/c", "beneficiary acct",
+                     "beneficiary iban", "a/c no", "a/c number", "credit account", "credit acct", "credit a/c",
+                     "creditor account", "creditor iban", "recipient account", "receiving account", "destination account",
+                     "to account", "vendor account", "supplier account", "vendor bank account", "supplier bank account",
+                     "vendor iban", "supplier iban", "iban number", "clabe", "bban"],
     "email_domains": ["email domains", "email_domains", "email domain", "domain", "domains", "email", "remittance email",
                       "contact email"],
     "created_on": ["created on", "created_on", "created", "date added", "vendor since", "added"],
@@ -51,7 +60,75 @@ FIELDS = {
 
 
 def _key(s: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", (s or "").lower())
+    s = (s or "").lower()
+    return re.sub(r"[^a-z0-9]", "", s.replace("#", " no ") if re.search(r"[a-z0-9]", s) else s)
+
+
+# Columns about accounts that aren't the payee's bank account. They are still looked at: see _account_column.
+_LEDGER = re.compile(r"^gl|glac|glcode|ledger|expense|costcent|chartof|accounttype|accountname|accountholder|accountmanager|"
+                     r"accountowner|accountdesc|accountcurrency|accountcode|accountcategory|accountsp|accountant|accountref|accountnote|customeraccount")
+_PAYING = re.compile(r"^(from|debit|debitor|debtor|funding|source|ordering|originator|originating|payer|payfrom|our)"
+                     r"(bank)?(account|acct|ac|iban)")
+_ACCOUNTISH = re.compile(r"account|acct|iban|bban|clabe|beneficiary|^acn|^ac$|payto|creditto|destination|bankdetail")
+_BANK_CODE = re.compile(r"routing|sortcode|bankcode|swift|^bic|^aba|bsb")
+_DATE = re.compile(r"\s*\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}\s*")
+
+
+def _is_iban(value: str) -> bool:
+    """A real IBAN by its check digits, so an order number is never taken for one."""
+    s = re.sub(r"[\s\-]", "", value).upper()
+    if not re.fullmatch(r"[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}", s):
+        return False
+    return int("".join(str(int(ch, 36)) for ch in s[4:] + s[:4])) % 97 == 1
+
+
+def _like_account(value: str) -> bool:
+    """Could this cell be a bank account? Seven or more digits and nothing but letters, digits and separators, or a long
+    number a spreadsheet turned into 1.23E+11. Ledger codes (1000, 6000-10) are shorter."""
+    if _DATE.fullmatch(value):
+        return False
+    if re.fullmatch(r"\s*[0-9]+([.,][0-9]+)?E\+?[0-9]+\s*", value, re.I):
+        return True
+    return (sum(ch.isdigit() for ch in value) >= 7 and len(value) <= 64
+            and re.fullmatch(r"[A-Za-z]{0,4}[\w\s./\-]*", value) is not None and not re.search(r"[^\W\d_]{9,}", value))
+
+
+def _account_column(headers: list[str], rows, cols: dict[str, int]) -> list[str]:
+    """Find a bank-account column that the names alone didn't, and refuse a file with two that disagree. Adds
+    `bank_account` to `cols` when one is found. Returns notes about columns that were read as something else."""
+    notes, found = [], []
+    main = cols.get("bank_account")
+    taken = set(cols.values())
+    for i, head in enumerate(headers):
+        if i in taken:
+            continue
+        cells = [r[i] for _, r in rows if i < len(r) and r[i]]
+        k, named = _key(head), head or f"column {i + 1} (no name)"
+        if not cells:
+            continue
+        if _PAYING.search(k) and len({norm_account(c) for c in cells}) == 1:
+            continue  # the one account the company pays from
+        ledger = _LEDGER.search(k)
+        accountish = (_ACCOUNTISH.search(k) or not k) and not ledger
+        if _BANK_CODE.search(k) and not any(_is_iban(c) for c in cells):
+            notes.append(f"The column \"{named}\" is not checked: the vendor list holds account numbers, not bank codes. "
+                         "Compare it by hand if it has changed.")
+            continue
+        if any(_is_iban(c) for c in cells) or (accountish and any(_like_account(c) for c in cells)):
+            found.append((i, named))
+        elif accountish and main is None and re.search(r"account|acct|^ac$", k):
+            notes.append(f"The column \"{named}\" was read as ledger codes, not bank accounts, and was not checked. If it is "
+                         "where the bank will send the money, name it \"Bank account\" and upload the file again.")
+    if main is None and found:
+        main = cols["bank_account"] = found.pop(0)[0]
+    for i, named in found:
+        for n, r in rows:
+            a, b = (r[j] if j < len(r) else "" for j in (main, i))
+            if norm_account(a) != norm_account(b):
+                raise ValueError(f"The file has two columns that look like the account to pay: \"{headers[main]}\" and "
+                                 f"\"{named}\", and they differ on line {n}. Keep only the one your bank will use, so that "
+                                 "the account that is checked is the account that is paid.")
+    return notes
 
 
 def map_headers(headers: list[str], wanted: list[str]) -> dict[str, int]:
@@ -66,6 +143,7 @@ def map_headers(headers: list[str], wanted: list[str]) -> dict[str, int]:
             for syn in sorted(FIELDS[field], key=len, reverse=True):
                 k = _key(syn)
                 hit = next((i for i, h in enumerate(keys) if i not in used and
+                            not (field == "bank_account" and (_LEDGER.search(h) or _PAYING.search(h))) and
                             (h == k if pass_ == "exact" else (len(k) >= 4 and k in h))), None)
                 if hit is not None:
                     found[field] = hit
@@ -86,18 +164,44 @@ def read_table(text: str) -> tuple[list[str], list[tuple[int, list[str]]]]:
     if len(rows) > MAX_ROWS + 1:
         raise ValueError(f"The file has more than {MAX_ROWS} rows. Split it into smaller files.")
     header, body = rows[0], rows[1:]
+    for h in header:
+        check_text("a column name", h, 200)
     out = [(n, [c.strip() for c in r]) for n, r in enumerate(body, start=2) if any(c.strip() for c in r)]
     return [h.strip() for h in header], out
 
 
-def _records(text: str, required: list[str], optional: list[str]):
+_CELL_LIMIT = {"name": 200, "phone": 40, "number": 64, "email_domains": 1000,
+               **{k: MAX_LENGTH[k] for k in ("vendor_id", "invoice_number", "po_number", "bank_account")}}
+
+
+def _records(text: str, required: list[str], optional: list[str]) -> tuple[list[tuple[int, dict]], list[str]]:
+    """→ (rows as {field: text}, problems). A row with a value that can't be used is a problem, never a shortened row."""
     headers, rows = read_table(text)
     cols = map_headers(headers, required + optional)
     missing = [f for f in required if f not in cols]
     if missing:
         raise ValueError(f"Couldn't find a column for: {', '.join(m.replace('_', ' ') for m in missing)}. "
                          f"Columns found: {', '.join(headers) or 'none'}.")
-    return [(n, {f: (r[i] if i < len(r) else "") for f, i in cols.items()}) for n, r in rows]
+    problems, out, whole = [], [], []
+    for n, r in rows:
+        if any(r[len(headers):]):
+            problems.append(f"line {n}: it has more values than there are column names. If an amount has a comma in it, "
+                            "put the amount in quotes")
+        else:
+            whole.append((n, r))
+    if "bank_account" in (*required, *optional):
+        problems = _account_column(headers, whole, cols) + problems
+    for n, r in whole:
+        rec = {f: (r[i] if i < len(r) else "") for f, i in cols.items()}
+        try:
+            for f, value in rec.items():
+                check_text(f"the {f.replace('_', ' ')}", value, _CELL_LIMIT.get(f, 100))
+            if rec.get("bank_account"):
+                rec["bank_account"] = check_account("the bank account", rec["bank_account"])
+            out.append((n, rec))
+        except ValueError as exc:
+            problems.append(f"line {n}: {exc}")
+    return out, problems
 
 
 def parse_date(s: str, order: str = "mdy") -> date:
@@ -183,11 +287,12 @@ def import_vendors(store: Store, text: str, today: date | None = None, by: str =
     a backdated vendor would skip the new-vendor pause and make the real vendor look like the copy."""
     today = today or date.today()
     onboarding = not store.counts()["vendors"]
-    errors, vendors, added = [], [], []
-    for n, r in _records(text, ["name", "bank_account"], ["vendor_id", "email_domains", "created_on", "phone"]):
+    vendors, added = [], []
+    records, errors = _records(text, ["name", "bank_account"], ["vendor_id", "email_domains", "created_on", "phone"])
+    for n, r in records:
         try:
-            vid = (r.get("vendor_id") or "V-" + re.sub(r"[^A-Z0-9]", "", r["name"].upper())[:20])[:64]
-            if not r["name"] or not r["bank_account"]:
+            vid = (r.get("vendor_id") or "V-" + re.sub(r"[^A-Z0-9]", "", r["name"].upper())[:20])
+            if not r["name"] or not norm_account(r["bank_account"]):
                 raise ValueError("name and bank account are required")
             if onboarding:
                 created = parse_date(r["created_on"]) if r.get("created_on") else date(2000, 1, 1)
@@ -200,7 +305,7 @@ def import_vendors(store: Store, text: str, today: date | None = None, by: str =
             if existing:
                 domains, phone = existing.email_domains, existing.phone
                 new_domains = _domains(r["email_domains"]) if r.get("email_domains", "").strip() else domains
-                new_phone = r["phone"].strip()[:40] if r.get("phone", "").strip() else phone
+                new_phone = r["phone"].strip() if r.get("phone", "").strip() else phone
                 if set(new_domains) != set(domains):
                     raise ValueError(f"{vid}: email domains differ from the ones on file. Change them in the "
                                      "vendor screen, not by importing a file")
@@ -208,9 +313,9 @@ def import_vendors(store: Store, text: str, today: date | None = None, by: str =
                     raise ValueError(f"{vid}: the phone number differs from the one on file. Change it in the "
                                      "vendor screen, not by importing a file")
             else:
-                domains, phone = _domains(r.get("email_domains", "")), r.get("phone", "").strip()[:40]
+                domains, phone = _domains(r.get("email_domains", "")), r.get("phone", "").strip()
                 added.append(vid)
-            vendors.append(Vendor(vid, r["name"][:200], r["bank_account"][:64], domains,
+            vendors.append(Vendor(vid, r["name"], r["bank_account"], domains,
                                   existing.created_on if existing else created,
                                   existing.bank_changed_on if existing else None, phone,
                                   existing.contact_changed_on if existing else None))
@@ -226,13 +331,14 @@ def import_vendors(store: Store, text: str, today: date | None = None, by: str =
 
 
 def import_pos(store: Store, text: str) -> tuple[int, list[str]]:
-    errors, pos = [], []
+    pos = []
     find = _vendor_lookup(store)
-    for n, r in _records(text, ["number", "amount"], ["vendor_id", "name", "billed"]):
+    records, errors = _records(text, ["number", "amount"], ["vendor_id", "name", "billed"])
+    for n, r in records:
         try:
             v = find(r)
             billed = parse_amount(r["billed"]) if r.get("billed") not in (None, "", "0", "0.00") else 0
-            po = PurchaseOrder(r["number"][:64], v.vendor_id, parse_amount(r["amount"]), billed)
+            po = PurchaseOrder(r["number"], v.vendor_id, parse_amount(r["amount"]), billed)
             existing = store.po(po.number)
             if existing and existing.vendor_id != po.vendor_id:
                 raise ValueError(f"PO {po.number} is for another vendor on file. A file can't move a purchase order")
@@ -258,9 +364,10 @@ def import_pos(store: Store, text: str) -> tuple[int, list[str]]:
 def import_history(store: Store, text: str, date_order: str = "mdy") -> tuple[int, int, list[str]]:
     """Past payments: so duplicate checks know what's already paid and the 'unusual amount' check has a baseline
     from day one. Re-importing the same file adds nothing twice. Returns (added, already there, errors)."""
-    errors, rows = [], []
+    rows = []
     find = _vendor_lookup(store)
-    for n, r in _records(text, ["invoice_number", "amount", "paid_on"], ["vendor_id", "name", "bank_account"]):
+    records, errors = _records(text, ["invoice_number", "amount", "paid_on"], ["vendor_id", "name", "bank_account"])
+    for n, r in records:
         try:
             v = find(r)
             paid = parse_date(r["paid_on"], date_order)
@@ -289,21 +396,24 @@ def import_history(store: Store, text: str, date_order: str = "mdy") -> tuple[in
 
 def read_payment_run(store: Store, text: str) -> tuple[list[dict], list[str]]:
     """The bills about to be paid, as rows the checkpoint can check. Unknown vendors are kept (they're a finding)."""
-    rows, errors = [], []
+    rows = []
     by_id, by_exact, by_norm = _vendor_indexes(store.vendors())
-    for n, r in _records(text, ["amount"], ["vendor_id", "name", "invoice_number", "bank_account", "po_number",
-                                            "currency"]):
+    records, errors = _records(text, ["amount"], ["vendor_id", "name", "invoice_number", "bank_account", "po_number",
+                                                  "currency"])
+    for n, r in records:
         try:
             key = (r.get("vendor_id") or r.get("name") or "").strip()
             if not key:
                 raise ValueError("no vendor")
             v = _match_vendor(by_id, by_exact, by_norm, r)
-            rows.append({"line": n, "vendor_id": v.vendor_id if v else key[:64], "vendor_name": v.name if v else key[:200],
-                         "invoice_number": (r.get("invoice_number") or "").strip()[:64] or f"line {n}",
+            if v is None and len(key) > 64:
+                raise ValueError(f"unknown vendor {key[:40]!r}...: import your vendor list first")
+            rows.append({"line": n, "vendor_id": v.vendor_id if v else key, "vendor_name": v.name if v else key,
+                         "invoice_number": (r.get("invoice_number") or "").strip() or f"line {n}",
                          "invoice_missing": not (r.get("invoice_number") or "").strip(),
-                         "amount_cents": parse_amount(r["amount"]), "bank_account": (r.get("bank_account") or "")[:64],
-                         "po_number": (r.get("po_number") or "")[:64],
-                         "currency": (r.get("currency") or "").strip().upper()[:3]})
+                         "amount_cents": parse_amount(r["amount"]), "bank_account": r.get("bank_account") or "",
+                         "po_number": r.get("po_number") or "",
+                         "currency": (r.get("currency") or "").strip().upper()})
         except ValueError as exc:
             errors.append(f"line {n}: {exc}")
     return rows, errors

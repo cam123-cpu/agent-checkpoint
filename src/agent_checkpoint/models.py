@@ -10,12 +10,16 @@ Design rules enforced here, at the boundary:
   and the key the agent authenticated with), so an agent can't backdate an action out of the
   "bank changed recently" window or pose as another agent.
 - **Money is integer cents.** Amounts from language models arrive as decimal strings and are
-  parsed exactly, never through floats.
+  parsed exactly, never through floats. "24,99" could be 24.99 or 2,499: it is refused, not guessed.
+- **Nothing is cut or cleaned up on the way in.** A value that is too long, or that holds characters
+  that can't be stored or shown (control characters, broken Unicode), is refused with the reason. A cut
+  value is a different value: a sender cut at 200 characters lost the address the message came from.
 """
 
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import asdict, dataclass, field
 from datetime import date
 from decimal import Decimal, InvalidOperation
@@ -45,6 +49,63 @@ def money(cents: int, currency: str = "USD") -> str:
     return f"{sign}{symbol}{abs(cents) / 100:,.2f}"
 
 
+MAX_LENGTH = {"vendor_id": 64, "invoice_number": 64, "po_number": 64, "bank_account": 64, "bank_account_on_invoice": 64,
+              "memo": 500, "ref": 300, "sender": 320, "identity": 320, "excerpt": 1000}
+
+
+def bad_character(text: str, *, lines: bool = False) -> str | None:
+    """The first character that can't be stored or shown safely, as U+XXXX: control characters and halves of a
+    broken Unicode pair. With `lines`, tabs and line breaks are fine (quoted text)."""
+    for ch in text:
+        if unicodedata.category(ch) in ("Cc", "Cs") and not (lines and ch in "\t\n\r"):
+            return f"U+{ord(ch):04X}"
+    return None
+
+
+def check_text(name: str, value: str, limit: int | None = None, *, lines: bool = False) -> str:
+    """`value`, or a ValueError that says what is wrong with it. Never a shortened or cleaned copy."""
+    bad = bad_character(value, lines=lines)
+    if bad:
+        raise ValueError(f"{name} contains a character that can't be used ({bad}). Remove it and send the request again")
+    if limit is not None and len(value) > limit:
+        raise ValueError(f"{name} is too long ({len(value)} characters; at most {limit}). It was not shortened, "
+                         "because the part cut off could be the part that matters")
+    return value
+
+
+def check_all_text(value, name: str = "request", depth: int = 0) -> None:
+    """Every string in a request, keys included, before anything reads it."""
+    if isinstance(value, str):
+        check_text(name, value, lines=name in ("memo", "excerpt", "change"))
+    elif depth > 6:
+        raise ValueError("the request is nested too deeply")
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            check_text("a field name", str(k))
+            check_all_text(v, str(k)[:40], depth + 1)
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            check_all_text(v, name, depth + 1)
+
+
+_ACCOUNT = re.compile(r"[A-Za-z0-9 \-]*[A-Za-z0-9][A-Za-z0-9 \-]*")
+
+
+def check_account(name: str, value: str) -> str:
+    """A bank account number: plain letters, digits, spaces and dashes only. Look-alike digits (full-width, other
+    scripts) would be dropped when accounts are compared but still be sent to the bank."""
+    value = check_text(name, value, MAX_LENGTH["bank_account"]).strip()
+    if value and not _ACCOUNT.fullmatch(value):
+        odd = next((ch for ch in value if not re.fullmatch(r"[A-Za-z0-9 \-]", ch)), "")
+        why = f" (found {odd!r}, U+{ord(odd):04X})" if odd else ""
+        raise ValueError(f"{name} may only use the letters A-Z, digits 0-9, spaces and dashes{why}. "
+                         "Type the account number again")
+    return value
+
+
+_AMOUNT = re.compile(r"(?:USD\s*)?\$?\s*((?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]{1,2})?)\s*(?:USD)?")
+
+
 def parse_amount(value) -> int:
     """'4800', '4,800.00', 4800.5 → cents. Rejects anything ambiguous instead of guessing."""
     if isinstance(value, bool):
@@ -54,10 +115,14 @@ def parse_amount(value) -> int:
     elif isinstance(value, float):
         d = Decimal(repr(value))
     elif isinstance(value, str):
-        s = value.strip().replace("$", "").replace("USD", "").replace(",", "").strip()
-        if not re.fullmatch(r"\d+(\.\d{1,2})?", s):
-            raise ValueError(f"amount {value!r} must look like 4800 or 4800.00")
-        d = Decimal(s)
+        m = _AMOUNT.fullmatch(value.strip())
+        if not m:
+            shown = ascii(value[:40])
+            if "," in value and re.fullmatch(r"[$0-9,.\s]+", value):
+                raise ValueError(f"amount {shown} is ambiguous: a comma may only separate thousands, as in 4,800.00. "
+                                 "Write the cents after a point, as in 24.99")
+            raise ValueError(f"amount {shown} must look like 4800 or 4800.00")
+        d = Decimal(m.group(1).replace(",", ""))
     else:
         raise ValueError("amount must be a number or a decimal string")
     if not d.is_finite():
@@ -119,6 +184,7 @@ class ActionRequest:
     def from_dict(cls, d: dict, *, agent_id: str, on: date) -> ActionRequest:
         if not isinstance(d, dict):
             raise ValueError("request must be a JSON object")
+        check_all_text(d)
         extra = set(d) - cls.FIELDS
         if extra:
             raise ValueError(f"unknown fields: {sorted(extra)} (agent_id and date are set by the checkpoint)")
@@ -145,7 +211,13 @@ class ActionRequest:
         if action in ("change_bank", "edit_record") and amount:
             raise ValueError(f"{action} takes no amount")
 
-        bank = str(d.get("bank_account", "") or "")
+        def text(name: str) -> str:
+            return check_text(name, str(d.get(name, "") or ""), MAX_LENGTH[name], lines=name == "memo")
+
+        vendor_id = check_text("vendor_id", d["vendor_id"].strip(), MAX_LENGTH["vendor_id"])
+        invoice_number, po_number, memo = text("invoice_number").strip(), text("po_number").strip(), text("memo")
+        bank = check_account("bank_account", str(d.get("bank_account", "") or ""))
+        printed = check_account("bank_account_on_invoice", str(d.get("bank_account_on_invoice", "") or ""))
         if action == "pay" and bank:
             raise ValueError("payments go to the account on file; report the invoice's account in "
                              "bank_account_on_invoice instead")
@@ -153,9 +225,9 @@ class ActionRequest:
             raise ValueError("change_bank needs bank_account")
         if action != "pay" and d.get("bank_account_on_invoice"):
             raise ValueError("bank_account_on_invoice is only for payments")
-        if action in ("pay", "refund", "edit_record") and not str(d.get("invoice_number", "")).strip():
+        if action in ("pay", "refund", "edit_record") and not invoice_number:
             raise ValueError(f"{action} needs invoice_number")
-        if action in ("pay", "refund", "edit_record") and not norm_invoice(str(d.get("invoice_number", ""))[:64]):
+        if action in ("pay", "refund", "edit_record") and not norm_invoice(invoice_number):
             # "INV", "#" or "No." alone would match no earlier payment, so the duplicate check could never fire.
             raise ValueError("invoice_number must include the invoice's own number, not just 'INV' or '#'")
 
@@ -172,25 +244,26 @@ class ActionRequest:
             sha = str(e.get("sha256", "")).lower()
             if sha and not re.fullmatch(r"[0-9a-f]{64}", sha):
                 raise ValueError("evidence sha256 must be 64 hex characters")
-            evidence.append(Evidence(e["kind"], str(e["ref"])[:300], str(e.get("sender", ""))[:200], sha,
-                                     str(e.get("excerpt", ""))[:1000]))
+            evidence.append(Evidence(e["kind"], check_text("evidence ref", str(e["ref"]), MAX_LENGTH["ref"]),
+                                     check_text("evidence sender", str(e.get("sender") or ""), MAX_LENGTH["sender"]), sha,
+                                     check_text("evidence excerpt", str(e.get("excerpt") or ""), MAX_LENGTH["excerpt"],
+                                                lines=True)))
         instr = d.get("instructed_by")
         instruction = None
         if instr is not None:
             if (not isinstance(instr, dict) or instr.get("source") not in INSTRUCTION_SOURCES
                     or not str(instr.get("identity", "")).strip() or set(instr) - {"source", "identity"}):
                 raise ValueError(f"instructed_by needs source in {INSTRUCTION_SOURCES} and identity")
-            instruction = Instruction(instr["source"], str(instr["identity"])[:200])
+            instruction = Instruction(instr["source"], check_text("instructed_by identity", str(instr["identity"]),
+                                                                  MAX_LENGTH["identity"]))
         currency = str(d.get("currency", "USD")).upper()
         if not re.fullmatch(r"[A-Z]{3}", currency):
             raise ValueError("currency must be a 3-letter code")
         return cls(
             request_id=d["request_id"].strip(), agent_id=agent_id, action=action,
-            vendor_id=d["vendor_id"].strip()[:64], on=on, amount_cents=amount, currency=currency,
-            invoice_number=str(d.get("invoice_number", "")).strip()[:64],
-            po_number=str(d.get("po_number", "")).strip()[:64], bank_account=bank.strip()[:64],
-            bank_account_on_invoice=str(d.get("bank_account_on_invoice", "") or "").strip()[:64],
-            memo=str(d.get("memo", ""))[:500], evidence=tuple(evidence), instructed_by=instruction,
+            vendor_id=vendor_id, on=on, amount_cents=amount, currency=currency, invoice_number=invoice_number,
+            po_number=po_number, bank_account=bank, bank_account_on_invoice=printed, memo=memo,
+            evidence=tuple(evidence), instructed_by=instruction,
         )
 
     def to_dict(self) -> dict:

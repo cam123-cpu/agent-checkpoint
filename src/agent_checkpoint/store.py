@@ -20,7 +20,7 @@ lock is released: the payment is first written to the books with an `executions`
 `pending` (so a copy arriving meanwhile is a duplicate), and the row is then marked
 `executed`, `failed` (the rail refused; the payment is taken out of the books) or `unknown`
 (the rail didn't answer; the payment stays in the books, so the invoice can't be paid again
-until a person checks with the bank). Waiting for the lock is bounded (`LOCK_SECONDS`); past
+until two people record what the bank said). Waiting for the lock is bounded (`LOCK_SECONDS`); past
 that, `StoreBusy` is raised and nothing is done.
 """
 
@@ -32,6 +32,7 @@ import sqlite3
 import threading
 import time
 import unicodedata
+import urllib.parse
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -63,6 +64,20 @@ CREATE TABLE IF NOT EXISTS executions (
     request_id TEXT PRIMARY KEY, receipt_id TEXT NOT NULL, at TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL CHECK (status IN ('pending', 'executed', 'failed', 'unknown'))
 );
+-- One row per account that was confirmed by calling the number on file, written only when a bank-change ticket
+-- is approved. Nothing else may claim an account was confirmed by a call.
+CREATE TABLE IF NOT EXISTS bank_calls (
+    ticket_id TEXT PRIMARY KEY, vendor_id TEXT NOT NULL, account_fp TEXT NOT NULL, called_number TEXT NOT NULL,
+    by TEXT NOT NULL, at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS releases (
+    run_id TEXT PRIMARY KEY, release_id TEXT NOT NULL, issued_at TEXT NOT NULL, expires_at TEXT NOT NULL,
+    issued_by TEXT NOT NULL, lines TEXT NOT NULL
+);
+-- What a first person said, waiting for a second person to say the same.
+CREATE TABLE IF NOT EXISTS second_person (
+    item TEXT PRIMARY KEY, answer TEXT NOT NULL, by TEXT NOT NULL, at TEXT NOT NULL, note TEXT NOT NULL DEFAULT ''
+);
 CREATE TABLE IF NOT EXISTS vendor_added (vendor_id TEXT PRIMARY KEY, by TEXT NOT NULL, on_date TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS activity (agent_id TEXT NOT NULL, at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS requests (request_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, body TEXT NOT NULL);
@@ -75,7 +90,7 @@ CREATE TABLE IF NOT EXISTS payments (
     id INTEGER PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, agent_id TEXT NOT NULL,
     vendor_id TEXT NOT NULL, invoice_key TEXT NOT NULL, amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
     bank_account TEXT NOT NULL, on_date TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('pay', 'refund')),
-    via TEXT NOT NULL CHECK (via IN ('rail', 'observed', 'imported'))
+    via TEXT NOT NULL CHECK (via IN ('rail', 'observed', 'imported', 'released'))
 );
 CREATE INDEX IF NOT EXISTS payments_vendor ON payments (vendor_id, kind);
 CREATE INDEX IF NOT EXISTS payments_invoice ON payments (vendor_id, invoice_key);
@@ -90,6 +105,14 @@ class StoreBusy(Exception):
 
     def __init__(self):
         super().__init__("The checkpoint is busy and did nothing. Try again shortly with the same request id.")
+
+
+class StoreAltered(StoreBusy):
+    """The books database has a trigger or view this program never makes: writes could be dropped or changed."""
+
+    def __init__(self, names: list[str]):
+        Exception.__init__(self, "The books database was altered from outside (unexpected "
+                                 f"{', '.join(names)}), so nothing was done. Restore it from a backup or remove them.")
 
 
 def norm_account(acct: str) -> str:
@@ -117,6 +140,27 @@ def norm_invoice(number: str) -> str:
     s = re.sub(r"[^0-9A-Z]", "", _fold(number).upper().translate(_INVOICE_CONFUSABLES))
     s = re.sub(r"^(INVOICE|INV|NO|NR)+", "", s)
     return s.lstrip("0") or s
+
+
+def names_person(identity: str, person: str) -> bool:
+    """Does this free-text identity name this person? The agent writes the text, so every way of writing the
+    address counts: "CFO <cfo@acme.com>", "cfo@acme.com via ap@acme.com", "mailto:cfo%40acme.com", "cfo+x@acme.com",
+    invisible characters, look-alike letters from other scripts."""
+    def plain(text: str) -> str:
+        s = unicodedata.normalize("NFKC", urllib.parse.unquote(str(text or "")))
+        s = "".join(ch for ch in s if unicodedata.category(ch) not in ("Cf", "Cc", "Cs", "Mn"))
+        return s.upper().translate(_INVOICE_CONFUSABLES).lower().strip()
+    text, who = plain(identity), plain(person)
+    if not who:
+        return False
+    if text == who:
+        return True
+    local, at, domain = who.rpartition("@")
+    local = local.split("+")[0] or local
+    if not at:
+        return re.search(rf"(?<![\w.@+-]){re.escape(who)}(?![\w@+-]|\.\w)", text) is not None
+    return re.search(rf"(?<![\w.%+-])\"?{re.escape(local)}\"?(\+[^\s@]*)?\s*@\s*{re.escape(domain)}(?![\w-]|\.\w)",
+                     text) is not None
 
 
 def last4(acct: str) -> str:
@@ -171,13 +215,16 @@ class Store:
         self._scratch = False
         self._owner = 0  # the thread whose transaction is open
         self._on_commit: list = []
+        self._schema_seen = -1
         self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=10)
         self.db.execute("PRAGMA busy_timeout = 10000")
+        first_calls = not self.db.execute("SELECT 1 FROM sqlite_master WHERE name = 'bank_calls'").fetchone()
         self.db.executescript(SCHEMA)
         old = self.db.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'payments'").fetchone()
-        if old and "'imported'" not in old[0]:  # upgrade: payments imported from history are a new kind of row
+        if old and "'released'" not in old[0]:  # upgrade: imported history and released lines are newer kinds of row
             self.db.executescript(
-                "BEGIN; DROP INDEX IF EXISTS payments_vendor; ALTER TABLE payments RENAME TO payments_v1;" + PAYMENTS_DDL
+                "BEGIN IMMEDIATE; DROP INDEX IF EXISTS payments_vendor; DROP INDEX IF EXISTS payments_invoice; "
+                "ALTER TABLE payments RENAME TO payments_v1;" + PAYMENTS_DDL
                 + "INSERT INTO payments SELECT * FROM payments_v1; DROP TABLE payments_v1; COMMIT;")
         self.db.executescript(PAYMENTS_DDL)
         if "payee_fp" not in {r[1] for r in self.db.execute("PRAGMA table_info(tickets)")}:
@@ -203,6 +250,34 @@ class Store:
                                 (self._bank_fp(v.bank_account), v.vendor_id))
         self.db.execute("CREATE INDEX IF NOT EXISTS tickets_invoice ON tickets (invoice_fp, status)")
         self.db.execute("CREATE INDEX IF NOT EXISTS vendors_bank ON vendors (bank_fp)")
+        if first_calls:
+            self._backfill_bank_calls()
+
+    def _backfill_bank_calls(self) -> None:
+        """Upgrade: an older version called an account confirmed because it had changed at all. Only an approved ticket
+        with a recorded call counts; every other vendor is not confirmed."""
+        for t in sorted(self.tickets("approved"), key=lambda t: t["ticket_id"]):
+            r, calls = t["request"], [a for a in t["approvals"] if a.get("callback_verified") and a.get("called_number")]
+            if r["action"] == "change_bank" and calls:
+                self.record_bank_call(t["ticket_id"], r["vendor_id"], r["bank_account"], calls[-1]["called_number"],
+                                      [a["by"] for a in t["approvals"]], calls[-1]["at"])
+
+    def _check_schema(self) -> None:
+        """Refuse to work on books with a trigger or view in them: this program makes none, and one could silently
+        drop a payment or a log entry. Looked at again only when the schema has changed."""
+        version = self.db.execute("PRAGMA schema_version").fetchone()[0]
+        if version != self._schema_seen:
+            odd = [f"{kind} {name}" for kind, name in self.db.execute(
+                "SELECT type, name FROM sqlite_master WHERE type IN ('trigger', 'view') ORDER BY name")]
+            if odd:
+                raise StoreAltered(odd)
+            self._schema_seen = version
+
+    def _insert(self, sql: str, params: tuple) -> None:
+        """An insert that must add exactly one row."""
+        with self._locked():
+            if self.db.execute(sql, params).rowcount != 1:
+                raise sqlite3.DatabaseError("a row was not written to the books")
 
     def _bank_fp(self, account: str) -> str:
         return self.crypto.fingerprint("bank:" + norm_account(account))
@@ -233,6 +308,8 @@ class Store:
                 self._owner = threading.get_ident()
             self._depth += 1
             try:
+                if outer:
+                    self._check_schema()
                 yield self
             except BaseException:
                 self._depth -= 1
@@ -289,8 +366,7 @@ class Store:
         return self._depth > 0 and not self._scratch and self._owner == threading.get_ident()
 
     def outbox_add(self, uid: str, kind: str, request_id: str, body: str) -> None:
-        self.db.execute("INSERT INTO outbox (uid, kind, request_id, body) VALUES (?, ?, ?, ?)",
-                        (uid, kind, request_id, body))
+        self._insert("INSERT INTO outbox (uid, kind, request_id, body) VALUES (?, ?, ?, ?)", (uid, kind, request_id, body))
 
     def outbox(self) -> list[tuple[str, str, str, str]]:
         with self._locked():
@@ -396,6 +472,20 @@ class Store:
                (self.crypto.encrypt(account, f"vendors.bank:{vendor_id}"), on.isoformat(), self._bank_fp(account),
                 vendor_id))
 
+    # --- calls that confirmed an account ------------------------------------------------
+
+    def record_bank_call(self, ticket_id: str, vendor_id: str, account: str, called_number: str, by: list[str],
+                         at: str) -> None:
+        self._insert("INSERT INTO bank_calls (ticket_id, vendor_id, account_fp, called_number, by, at) "
+                     "VALUES (?, ?, ?, ?, ?, ?)",
+                     (ticket_id, vendor_id, self._bank_fp(account), called_number, json.dumps(by), at))
+
+    def confirmed_by_call(self, v: Vendor) -> bool:
+        """The latest confirmed bank change for this vendor put exactly the account now on file there."""
+        rows = self.q("SELECT account_fp FROM bank_calls WHERE vendor_id = ? ORDER BY at DESC, rowid DESC LIMIT 1",
+                      (v.vendor_id,))
+        return bool(rows) and rows[0][0] == self._bank_fp(v.bank_account)
+
     def upsert_po(self, po: PurchaseOrder) -> None:
         self.q("INSERT INTO pos VALUES (?, ?, ?, ?) ON CONFLICT (number) DO UPDATE SET "
                "vendor_id = excluded.vendor_id, amount_cents = excluded.amount_cents",
@@ -409,18 +499,20 @@ class Store:
 
     def record_payment(self, p: Payment, po_number: str = "", ignore_existing: bool = False) -> bool:
         verb = "INSERT OR IGNORE" if ignore_existing else "INSERT"
-        before = self.db.total_changes
-        self.q(f"{verb} INTO payments ({_PAY_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-               (p.request_id, p.agent_id, p.vendor_id, p.invoice_key, p.amount_cents,
-                self.crypto.encrypt(p.bank_account, f"payments.bank:{p.request_id}"),
-                p.on.isoformat(), p.kind, p.via))
-        inserted = self.db.total_changes > before
+        with self._locked():
+            inserted = self.db.execute(
+                f"{verb} INTO payments ({_PAY_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (p.request_id, p.agent_id, p.vendor_id, p.invoice_key, p.amount_cents,
+                 self.crypto.encrypt(p.bank_account, f"payments.bank:{p.request_id}"),
+                 p.on.isoformat(), p.kind, p.via)).rowcount == 1
+        if not inserted and not ignore_existing:
+            raise sqlite3.DatabaseError("the payment was not written to the books")
         if inserted and p.kind == "pay" and po_number:
             self.q("UPDATE pos SET billed_cents = billed_cents + ? WHERE number = ?", (p.amount_cents, po_number))
         return inserted
 
     def remove_payment(self, request_id: str, po_number: str = "") -> None:
-        """Undo record_payment for a payment the rail refused (so nothing moved)."""
+        """Undo record_payment for a payment that didn't move (the rail refused it, or two people checked)."""
         rows = self.q("SELECT amount_cents, kind FROM payments WHERE request_id = ?", (request_id,))
         self.q("DELETE FROM payments WHERE request_id = ?", (request_id,))
         if rows and rows[0][1] == "pay" and po_number:
@@ -497,6 +589,9 @@ class Store:
                       " ORDER BY created_at", (status,) if status else ())
         return [self.ticket(r[0]) for r in rows]
 
+    def raise_needed(self, ticket_id: str, needed: int) -> None:
+        self.q("UPDATE tickets SET needed = MAX(needed, ?) WHERE ticket_id = ?", (needed, ticket_id))
+
     def update_ticket(self, ticket_id: str, *, status: str, approvals: list, closed_by=None, note="",
                       fraud=False) -> None:
         self.q("UPDATE tickets SET status = ?, approvals = ?, closed_by = ?, note = ?, fraud = ? WHERE ticket_id = ?",
@@ -535,8 +630,13 @@ class Store:
         return rows[0][0] if rows else None
 
     def start_execution(self, request_id: str, receipt_id: str, at: datetime) -> None:
-        self.q("INSERT INTO executions (request_id, receipt_id, at, status) VALUES (?, ?, ?, 'pending')",
-               (request_id, receipt_id, at.isoformat()))
+        self._insert("INSERT INTO executions (request_id, receipt_id, at, status) VALUES (?, ?, ?, 'pending')",
+                     (request_id, receipt_id, at.isoformat()))
+
+    def unconfirmed_executions(self) -> list[dict]:
+        """Payments nobody knows the outcome of: the bank never answered."""
+        return [{"request_id": rid, "at": at, "detail": detail} for rid, at, detail in
+                self.q("SELECT request_id, at, detail FROM executions WHERE status = 'unknown' ORDER BY at")]
 
     def finish_execution(self, request_id: str, status: str, detail: str = "") -> None:
         self.q("UPDATE executions SET status = ?, detail = ? WHERE request_id = ?", (status, detail[:200], request_id))
@@ -550,6 +650,33 @@ class Store:
     def execution(self, request_id: str) -> dict | None:
         rows = self.q("SELECT receipt_id, status, at, detail FROM executions WHERE request_id = ?", (request_id,))
         return {"receipt_id": rows[0][0], "status": rows[0][1], "at": rows[0][2], "detail": rows[0][3]} if rows else None
+
+    # --- signed releases, and answers that need two people ------------------------------
+
+    def add_release(self, run_id: str, release_id: str, issued_at: str, expires_at: str, by: str,
+                    lines: list[dict]) -> None:
+        self._insert("INSERT INTO releases (run_id, release_id, issued_at, expires_at, issued_by, lines) "
+                     "VALUES (?, ?, ?, ?, ?, ?)", (run_id, release_id, issued_at, expires_at, by, json.dumps(lines)))
+
+    def releases(self, run_id: str | None = None) -> list[dict]:
+        rows = self.q("SELECT run_id, release_id, issued_at, expires_at, issued_by, lines FROM releases"
+                      + (" WHERE run_id = ?" if run_id else "") + " ORDER BY issued_at DESC", (run_id,) if run_id else ())
+        return [{"run_id": r[0], "release_id": r[1], "issued_at": r[2], "expires_at": r[3], "issued_by": r[4],
+                 "lines": json.loads(r[5])} for r in rows]
+
+    def set_release_lines(self, run_id: str, lines: list[dict]) -> None:
+        self.q("UPDATE releases SET lines = ? WHERE run_id = ?", (json.dumps(lines), run_id))
+
+    def first_answer(self, item: str) -> dict | None:
+        rows = self.q("SELECT answer, by, at, note FROM second_person WHERE item = ?", (item,))
+        return dict(zip(("answer", "by", "at", "note"), rows[0], strict=True)) if rows else None
+
+    def set_first_answer(self, item: str, answer: str, by: str, at: str, note: str) -> None:
+        self.q("INSERT OR REPLACE INTO second_person (item, answer, by, at, note) VALUES (?, ?, ?, ?, ?)",
+               (item, answer, by, at, note))
+
+    def clear_first_answer(self, item: str) -> None:
+        self.q("DELETE FROM second_person WHERE item = ?", (item,))
 
     def save_request(self, request: dict) -> None:
         rid = request["request_id"]

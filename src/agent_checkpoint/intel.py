@@ -53,6 +53,30 @@ BLOCK_AT = 2             # reports from this many different companies block; few
 LOCK_SECONDS = 2.0
 
 
+# Places where anyone can get a name of their own under a common ending: x.github.io says nothing about github.io.
+HOSTING_DOMAINS = frozenset("""
+github.io gitlab.io netlify.app vercel.app pages.dev workers.dev web.app firebaseapp.com herokuapp.com onrender.com fly.dev
+azurewebsites.net cloudapp.net windows.net amazonaws.com cloudfront.net appspot.com run.app googleusercontent.com
+blogspot.com wordpress.com wixsite.com weebly.com squarespace.com square.site webflow.io myshopify.com shopify.com
+godaddysites.com strikingly.com jimdosite.com jimdofree.com site123.me carrd.co notion.site substack.com zendesk.com
+freshdesk.com sharepoint.com zohomail.com ngrok.io ngrok.app ngrok-free.app repl.co replit.app glitch.me surge.sh
+duckdns.org no-ip.org ddns.net dyndns.org hopto.org uk.com us.com eu.com gb.com de.com co.com br.com cn.com
+""".split())
+_SUFFIX_WORDS = frozenset("""
+co com org net edu gov ac mil gob gouv go or ne ad ed gr lg nom ltd plc me sch nhs police id web info biz firm gen ind
+asso in nic school geek govt iwi maori cri health parliament
+""".split())
+
+
+def public_suffix(domain: str) -> bool:
+    """An ending under which anyone can register a name: 'com', 'co.uk', 'com.au', 'github.io'. Not a full copy of the
+    public suffix list: two short parts such as com.au are recognised by their form."""
+    d = (domain or "").lower().strip().strip(".")
+    parts = d.split(".")
+    return len(parts) < 2 or d in HOSTING_DOMAINS or (
+        len(parts) == 2 and len(parts[1]) == 2 and parts[0] in _SUFFIX_WORDS)
+
+
 def shared_domain(domain: str) -> bool:
     d = (domain or "").lower().strip().rstrip(".")
     return d in SHARED_DOMAINS or any(d.endswith("." + s) for s in SHARED_DOMAINS)

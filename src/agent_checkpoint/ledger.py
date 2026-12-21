@@ -26,6 +26,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 import sqlite3
 import threading
 from datetime import UTC, datetime
@@ -57,6 +58,42 @@ def _canonical(obj) -> str:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
+_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def storable(text: str) -> str:
+    """Half a character (a lone surrogate) can't be written as UTF-8. Keep it as visible text, like \\ud800."""
+    return _SURROGATE.sub(lambda m: f"\\u{ord(m.group()):04x}", text)
+
+
+def _storable_body(obj):
+    if isinstance(obj, str):
+        return storable(obj)
+    if isinstance(obj, dict):
+        return {storable(str(k)): _storable_body(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_storable_body(v) for v in obj]
+    return obj
+
+
+def _objects(db: sqlite3.Connection) -> dict[tuple[str, str], str]:
+    return {(kind, name): " ".join((sql or "").split()) for kind, name, sql in
+            db.execute("SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")}
+
+
+def _expected_objects() -> dict[tuple[str, str], str]:
+    db = sqlite3.connect(":memory:")
+    try:
+        db.executescript(SCHEMA)
+        return _objects(db)
+    finally:
+        db.close()
+
+
+class LedgerError(sqlite3.DatabaseError):
+    """An entry could not be written, or the log's own structure was altered."""
+
+
 class Ledger:
     def __init__(self, path: str, key: bytes):
         if len(key) < 32:
@@ -65,6 +102,7 @@ class Ledger:
         self._lock = threading.Lock()
         self._db = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=10)
         self._db.executescript(SCHEMA)
+        self._schema_seen = -1
         self._verified: tuple[tuple[int, str], tuple[bool, str]] | None = None
 
     def _hash(self, prev: str, at: str, kind: str, request_id: str, body: str) -> tuple[str, str]:
@@ -73,11 +111,28 @@ class Ledger:
         sig = hmac.new(self._key, digest.encode(), hashlib.sha256).hexdigest()
         return digest, sig
 
+    def _unexpected(self) -> str:
+        """Anything in the database that this program doesn't create: a planted trigger can drop entries unseen."""
+        want = _expected_objects()
+        odd = [f"{kind} {name}" for (kind, name), sql in sorted(_objects(self._db).items()) if want.get((kind, name)) != sql]
+        return ", ".join(odd)
+
+    def check_schema(self) -> None:
+        """Looked at again only when the schema has changed."""
+        version = self._db.execute("PRAGMA schema_version").fetchone()[0]
+        if version != self._schema_seen:
+            odd = self._unexpected()
+            if odd:
+                raise LedgerError(f"the log's database was altered from outside: unexpected {odd}")
+            self._schema_seen = version
+
     def append(self, kind: str, request_id: str, body: dict, *, uid: str = "") -> str:
         """Add an entry. With `uid` (from the books' outbox), appending the same entry twice adds it once."""
+        kind, request_id, body = storable(kind), storable(request_id), _storable_body(body)
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
             try:
+                self.check_schema()
                 if uid:
                     seen = self._db.execute("SELECT hash FROM ledger_uids WHERE uid = ?", (uid,)).fetchone()
                     if seen:
@@ -88,9 +143,11 @@ class Ledger:
                 at = datetime.now(UTC).isoformat(timespec="microseconds")
                 text = _canonical(body)
                 digest, sig = self._hash(prev, at, kind, request_id, text)
-                self._db.execute(
+                cur = self._db.execute(
                     "INSERT INTO ledger (at, kind, request_id, body, prev_hash, hash, sig) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?)", (at, kind, request_id, text, prev, digest, sig))
+                if cur.rowcount != 1:
+                    raise LedgerError("the entry was not written")
                 if uid:
                     self._db.execute("INSERT INTO ledger_uids (uid, hash) VALUES (?, ?)", (uid, digest))
                 self._db.execute("COMMIT")
@@ -150,4 +207,7 @@ class Ledger:
             r = self._db.execute("SELECT hash FROM ledger WHERE seq = ?", (expected_head["seq"],)).fetchone()
             if not r or r[0] != expected_head["hash"]:
                 return False, f"entry {expected_head['seq']} no longer matches the published hash"
+        odd = self._unexpected()
+        if odd:
+            return False, f"the log's database was altered from outside: unexpected {odd}"
         return True, f"{last_seq} entries, chain intact"

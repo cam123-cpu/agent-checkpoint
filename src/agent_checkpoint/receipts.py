@@ -28,7 +28,12 @@ def _canonical(d: dict) -> bytes:
 
 
 class ReceiptError(Exception):
-    pass
+    """The rail refused the receipt, and nothing moved."""
+
+
+class AlreadyUsed(ReceiptError):
+    """The rail has seen this receipt (or request) before. It says nothing about whether money moved: the first use
+    may have paid. A rail that retries after a timeout ends up here, so it must never be read as "not paid"."""
 
 
 class Signer:

@@ -4,7 +4,7 @@ import json
 from datetime import UTC, date, datetime, timedelta
 
 import pytest
-from conftest import ACCT, pay, policy
+from conftest import ACCT, bank_change, pay, policy
 
 from agent_checkpoint.evidence import evidence, usage
 from agent_checkpoint.gateway import CheckpointError
@@ -109,7 +109,11 @@ def test_allowed_accounts_list(gw, clock):
     assert (first["version"], second["version"]) == (1, 2)
     # Loaded vendors have not been through a bank-change call. The list says so.
     assert second["accounts"] and all(a["confirmed_by_call"] is False for a in second["accounts"])
-    gw.org.store.set_bank("V1", ACCT, date(2026, 11, 1))
+    # This used to call set_bank() directly and expect True: that enforced a hole (pen test CM-1), because an account
+    # changed by any route then counted as confirmed. Only an approved change with a recorded call does.
+    gw.org.store.set_bank("V2", "US0009999000022", date(2026, 10, 1))
+    d = gw.submit(bank_change(), agent_id="ap")
+    gw.resolve(d.ticket_id, "cfo@acme.com", True, callback_verified=True, called_number="+1 555 0100")
     third = verify(pub, gw.allowed_accounts("cfo@acme.com"), "allowed_accounts", clock.now)
     by_id = {a["vendor_id"]: a for a in third["accounts"]}
     assert by_id["V1"]["confirmed_by_call"] is True and by_id["V2"]["confirmed_by_call"] is False
