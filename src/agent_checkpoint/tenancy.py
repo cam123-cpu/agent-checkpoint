@@ -33,9 +33,12 @@ import re
 import secrets
 import sys
 import threading
+from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import replace
 
 from .accounts import Accounts, User
+from .filelock import FileLock, read_text, write_atomic
 from .gateway import CheckpointError, Gateway, Org
 from .intel import Intel
 from .journal import Journal
@@ -77,6 +80,7 @@ class Registry:
         kh = keys_home if keys_home is not None else os.environ.get("AGENT_CHECKPOINT_KEYS", "")
         self.keys_home = os.path.abspath(kh) if kh else ""
         self._lock = threading.Lock()
+        self._settings_lock = FileLock(os.path.join(self.home, "settings.lock"))
         self._orgs: dict[str, Gateway] = {}
         self._intel: Intel | None = None
         self._accounts: Accounts | None = None
@@ -90,24 +94,29 @@ class Registry:
         kp = self.secret_path("intel.key")
         if not os.path.exists(kp):
             _write_secret(kp, secrets.token_bytes(32))
-        if not os.path.exists(self._keys_path):
-            self._save_keys({})
+        with self._settings():
+            if not os.path.exists(self._keys_path):
+                self._save_keys({})
+
+    @contextmanager
+    def _settings(self):
+        """Hold this across read, change and write of keys.json or policy.json. It keeps out other threads and
+        other processes (the command line beside a running server), so no change can undo another."""
+        os.makedirs(self.home, exist_ok=True)
+        with self._settings_lock():
+            yield
 
     @property
     def _keys_path(self) -> str:
         return os.path.join(self.home, "keys.json")
 
     def _load_keys(self) -> dict:
-        with open(self._keys_path) as f:
-            return json.load(f)
+        return json.loads(read_text(self._keys_path))
 
     def _save_keys(self, keys: dict) -> None:
+        """Call only inside `_settings()`, with keys read inside the same block."""
+        write_atomic(self._keys_path, json.dumps(keys, indent=2))
         self._keys_cache = None
-        tmp = self._keys_path + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(keys, f, indent=2)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, self._keys_path)
 
     def secret_path(self, name: str, org_id: str = "") -> str:
         """Where a secret lives. Separate keys folder if configured (falling back to an existing copy beside
@@ -126,7 +135,7 @@ class Registry:
         """Secrets that sit in the data folder: a backup or copy of it carries what's needed to read it."""
         found = []
         for root, _dirs, files in os.walk(self.home):
-            found += [os.path.join(root, f) for f in files if f.endswith(".key") or f == "signing.pem"]
+            found += [os.path.join(root, f) for f in files if f.endswith(".key") or f in ("signing.pem", "sso.secret")]
         return sorted(found)
 
     def move_secrets(self) -> list[str]:
@@ -169,40 +178,48 @@ class Registry:
         Signer.generate(org_id).save(self.secret_path("signing.pem", org_id))
 
     def save_policy(self, org_id: str, policy: Policy) -> None:
-        path = os.path.join(self.org_dir(org_id), "policy.json")
-        with open(path + ".tmp", "w") as f:
-            f.write(policy.to_json())
-        os.replace(path + ".tmp", path)
-        with self._lock:
-            gw = self._orgs.get(org_id)
-            if gw:
-                gw.org.policy = policy
+        """Overwrite the whole policy. To change part of it use `change_policy`, which can't lose someone else's change."""
+        self.change_policy(org_id, lambda _current: policy)
+
+    def change_policy(self, org_id: str, change: Callable[[Policy], Policy]) -> Policy:
+        """Apply `change` to the policy as it is on disk now, and save the result."""
+        with self._settings():
+            current = self.policy(org_id)
+            policy = change(current)
+            if policy != current:
+                write_atomic(os.path.join(self.org_dir(org_id), "policy.json"), policy.to_json())
+            with self._lock:
+                gw = self._orgs.get(org_id)
+                if gw:
+                    gw.org.policy = policy
+        return policy
 
     def policy(self, org_id: str) -> Policy:
-        with open(os.path.join(self.org_dir(org_id), "policy.json")) as f:
-            return Policy.from_json(f.read())
+        return Policy.from_json(read_text(os.path.join(self.org_dir(org_id), "policy.json")))
 
     def _new_key(self, prefix: str, org_id: str, kind: str, name: str) -> str:
         key = f"{prefix}_{org_id}_{secrets.token_urlsafe(32)}"
-        with self._lock:
+        with self._settings():
             keys = self._load_keys()
             keys[_hash(key)] = {"org": org_id, "kind": kind, "name": name}
             self._save_keys(keys)
         return key
 
     def add_agent(self, org_id: str, agent_id: str, scope: AgentScope) -> str:
-        p = self.policy(org_id)
-        self.save_policy(org_id, replace(p, agents={**p.agents, agent_id: scope}))
-        return self._new_key("ack", org_id, "agent", agent_id)
+        with self._settings():
+            self.change_policy(org_id, lambda p: replace(p, agents={**p.agents, agent_id: scope}))
+            return self._new_key("ack", org_id, "agent", agent_id)
 
     def add_approver(self, org_id: str, email: str) -> str:
         email = norm_person(email)
         if not email:
             raise ValueError("approver email is required")
-        p = self.policy(org_id)
-        if email not in p.approvers:
-            self.save_policy(org_id, replace(p, approvers=p.approvers + (email,)))
-        return self._new_key("apk", org_id, "approver", email)
+        with self._settings():
+            self._allow_approver(org_id, email)
+            return self._new_key("apk", org_id, "approver", email)
+
+    def _allow_approver(self, org_id: str, email: str) -> None:
+        self.change_policy(org_id, lambda p: p if email in p.approvers else replace(p, approvers=p.approvers + (email,)))
 
     def accounts(self) -> Accounts:
         if self._accounts is None:
@@ -220,9 +237,7 @@ class Registry:
             raise KeyError(org_id)
         user = self.accounts().create_user(email, org_id, role, password)
         if role in ("admin", "approver"):
-            p = self.policy(org_id)
-            if user.email not in p.approvers:
-                self.save_policy(org_id, replace(p, approvers=p.approvers + (user.email,)))
+            self._allow_approver(org_id, user.email)
         return user
 
     def set_person_disabled(self, email: str, disabled: bool) -> int:
@@ -234,15 +249,13 @@ class Registry:
         accounts.set_disabled(email, disabled)
         if org_id is None:
             return 0
-        p = self.policy(org_id)
         if not disabled:
             user = accounts.user(email)
-            if user and user.role in ("admin", "approver") and email not in p.approvers:
-                self.save_policy(org_id, replace(p, approvers=p.approvers + (email,)))
+            if user and user.role in ("admin", "approver"):
+                self._allow_approver(org_id, email)
             return 0
-        if email in p.approvers:
-            self.save_policy(org_id, replace(p, approvers=tuple(a for a in p.approvers if a != email)))
-        with self._lock:
+        with self._settings():
+            self.change_policy(org_id, lambda p: replace(p, approvers=tuple(a for a in p.approvers if a != email)))
             keys = self._load_keys()
             gone = [h for h, who in keys.items()
                     if who["org"] == org_id and who["kind"] == "approver" and norm_person(who["name"]) == email]
@@ -252,21 +265,21 @@ class Registry:
         return len(gone)
 
     def update_agent(self, org_id: str, agent_id: str, scope: AgentScope) -> None:
-        p = self.policy(org_id)
-        if agent_id not in p.agents:
-            raise KeyError(agent_id)
-        self.save_policy(org_id, replace(p, agents={**p.agents, agent_id: scope}))
+        def change(p: Policy) -> Policy:
+            if agent_id not in p.agents:
+                raise KeyError(agent_id)
+            return replace(p, agents={**p.agents, agent_id: scope})
+        self.change_policy(org_id, change)
 
     def remove_agent(self, org_id: str, agent_id: str) -> int:
         """Revoke every key the agent has and take it out of the policy. Returns the number of keys revoked."""
-        with self._lock:
+        with self._settings():
             keys = self._load_keys()
             gone = [h for h, who in keys.items() if who == {"org": org_id, "kind": "agent", "name": agent_id}]
             for h in gone:
                 del keys[h]
             self._save_keys(keys)
-        p = self.policy(org_id)
-        self.save_policy(org_id, replace(p, agents={k: v for k, v in p.agents.items() if k != agent_id}))
+            self.change_policy(org_id, lambda p: replace(p, agents={k: v for k, v in p.agents.items() if k != agent_id}))
         return len(gone)
 
     def agent_key_count(self, org_id: str) -> dict[str, int]:
@@ -277,7 +290,7 @@ class Registry:
         return out
 
     def revoke(self, key: str) -> bool:
-        with self._lock:
+        with self._settings():
             keys = self._load_keys()
             found = keys.pop(_hash(key), None)
             self._save_keys(keys)
@@ -338,15 +351,14 @@ class Registry:
         def stamp():
             st = os.stat(path)
             return st.st_mtime_ns, st.st_size, st.st_ino
-        seen = [stamp()]
+        seen: list = [None]  # read it on first use: it may have changed since this company was opened
 
         def refresh() -> None:
             try:
                 now = stamp()
                 if now == seen[0]:
                     return
-                with open(path) as f:
-                    policy = Policy.from_json(f.read())
+                policy = Policy.from_json(read_text(path))
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 raise CheckpointError(503, f"The company's policy.json can't be read ({type(exc).__name__}). "
                                            "Nothing was done; fix the file and try again.") from exc

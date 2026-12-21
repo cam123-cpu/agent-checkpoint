@@ -102,19 +102,19 @@ class SSOConfig:
         return self.issuer.rstrip("/") + "/.well-known/openid-configuration"
 
     @classmethod
-    def load(cls, org_dir: str) -> tuple[SSOConfig, str] | None:
+    def load(cls, org_dir: str, secret_path: str = "") -> tuple[SSOConfig, str] | None:
         path = os.path.join(org_dir, "sso.json")
         if not os.path.exists(path):
             return None
         with open(path) as f:
             cfg = cls(**json.load(f))
-        with open(os.path.join(org_dir, "sso.secret")) as f:
+        with open(secret_path or os.path.join(org_dir, "sso.secret")) as f:
             return cfg, f.read().strip()
 
-    def save(self, org_dir: str, client_secret: str) -> None:
+    def save(self, org_dir: str, client_secret: str, secret_path: str = "") -> None:
         with open(os.path.join(org_dir, "sso.json"), "w") as f:
             json.dump(asdict(self), f, indent=2)
-        path = os.path.join(org_dir, "sso.secret")
+        path = secret_path or os.path.join(org_dir, "sso.secret")
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:
             f.write(client_secret)

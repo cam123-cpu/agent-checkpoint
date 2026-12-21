@@ -51,8 +51,7 @@ def cmd_demo(args) -> int:
         print("demo company already exists; delete the folder to start again", file=sys.stderr)
         return 1
     reg.create_org("demo", "Demo Manufacturing")
-    p = reg.policy("demo")
-    reg.save_policy("demo", replace(p, mode="enforce", internal_domains=("demo.example",)))
+    reg.change_policy("demo", lambda p: replace(p, mode="enforce", internal_domains=("demo.example",)))
     agent_key = reg.add_agent("demo", "claude-ap", AgentScope(("pay", "change_bank", "refund"), 100_000_00,
                                                               150_000_00, "Claude"))
     approver_key = reg.add_approver("demo", "controller@demo.example")
@@ -142,7 +141,7 @@ def cmd_set_sso(args) -> int:
     if not secret:
         raise ValueError("pipe the client secret on stdin")
     cfg = SSOConfig(args.provider, args.client_id, args.tenant or "", args.domain or "", args.issuer or "")
-    cfg.save(reg.org_dir(args.org), secret)
+    cfg.save(reg.org_dir(args.org), secret, reg.secret_path("sso.secret", args.org))
     print(f"single sign-on with {cfg.label} is on for {args.org}.")
     print("Redirect URI to register with the provider: <public origin>/auth/sso/callback")
     print(f"Sign-in link for your people: <public origin>/?org={args.org}")
@@ -150,17 +149,18 @@ def cmd_set_sso(args) -> int:
 
 
 def cmd_remove_sso(args) -> int:
-    d = _registry(args).org_dir(args.org)
-    for f in ("sso.json", "sso.secret"):
-        if os.path.exists(os.path.join(d, f)):
-            os.remove(os.path.join(d, f))
+    reg = _registry(args)
+    d = reg.org_dir(args.org)
+    for path in {os.path.join(d, "sso.json"), os.path.join(d, "sso.secret"), reg.secret_path("sso.secret", args.org)}:
+        if os.path.exists(path):
+            os.remove(path)
     print(f"single sign-on turned off for {args.org}")
     return 0
 
 
 def cmd_set_mode(args) -> int:
     reg = _registry(args)
-    reg.save_policy(args.org, replace(reg.policy(args.org), mode=args.mode))
+    reg.change_policy(args.org, lambda p: replace(p, mode=args.mode))
     print(f"{args.org} is now in {args.mode} mode")
     return 0
 

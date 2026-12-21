@@ -231,7 +231,7 @@ def make_server(registry: Registry, host: str = "127.0.0.1", port: int = 8077, c
 
     def sso_config(org_id: str):
         try:
-            return SSOConfig.load(registry.org_dir(org_id)) if org_id else None
+            return SSOConfig.load(registry.org_dir(org_id), registry.secret_path("sso.secret", org_id)) if org_id else None
         except (ValueError, OSError, TypeError):
             return None
     limiter = RateLimiter(cfg.requests_per_minute)
@@ -853,7 +853,6 @@ def make_server(registry: Registry, host: str = "127.0.0.1", port: int = 8077, c
 
         @staticmethod
         def _save_settings(gw, user, b: dict) -> dict:
-            p = gw.org.policy
             changes = {}
             if "mode" in b:
                 if b["mode"] not in ("shadow", "enforce"):
@@ -878,10 +877,9 @@ def make_server(registry: Registry, host: str = "127.0.0.1", port: int = 8077, c
                         raise HTTPError(422, f"{field} must be a whole number from {lo} to {hi}")
                     changes[field] = v
             try:
-                new = replace(p, **changes)
+                registry.change_policy(gw.org.org_id, lambda p: replace(p, **changes))
             except ValueError as exc:
                 raise HTTPError(422, str(exc)) from exc
-            registry.save_policy(gw.org.org_id, new)
             gw.org.ledger.append("settings_changed", "-", {"by": user.email, "changes": changes})
             return views.settings(gw, accounts.users(user.org_id))
 
