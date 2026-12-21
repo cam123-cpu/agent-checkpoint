@@ -172,7 +172,7 @@ def main(argv=None) -> int:
     try:
         st = request(host, port, "POST", "/api/web/login", ctx=ctx, body=b"x" * (3 * 1024 * 1024), headers=fetch)[0]
         c.that(st in (400, 413), "oversized body refused", str(st))
-    except (BrokenPipeError, ConnectionResetError, ssl.SSLEOFError):
+    except (ConnectionError, ssl.SSLEOFError):
         c.ok("oversized body refused", "connection closed before the body was read")
 
     # --- sign-in rate limit (opt-in) -------------------------------------------------

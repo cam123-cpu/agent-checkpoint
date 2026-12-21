@@ -39,6 +39,33 @@ def test_norm_invoice():
     assert norm_invoice("INV-0042") == norm_invoice("inv 42") == norm_invoice("Invoice #42") == "42"
 
 
+def test_lookalike_letters_and_near_copies_of_an_invoice_are_caught(gw):
+    """Audit H-1 (P1): a Cyrillic I, a cent off, or a suffix must not make a paid invoice look new."""
+    assert norm_invoice("ІNV-77") == norm_invoice("INV-77") == "77"  # first letter is Cyrillic
+    assert gw.submit(pay("A1", 2_400_00, "INV-77", po=None), agent_id="ap").verdict is Verdict.GO
+    d = gw.submit(pay("A3", 2_399_99, "ІNV-77", po=None), agent_id="ap")
+    assert d.verdict is Verdict.BLOCK and "duplicate_payment" in checks(d)
+    d = gw.submit(pay("A4", 2_399_98, "INV-77/R", po=None), agent_id="ap")
+    assert d.verdict is Verdict.PAUSE and "near_duplicate" in checks(d)
+    assert len(gw.org.store.payments()) == 1
+
+
+def test_similar_invoice_with_a_different_amount_is_not_a_near_duplicate(gw):
+    gw.submit(pay("A1", 2_400_00, "INV-77", po=None), agent_id="ap")
+    d = gw.submit(pay("A2", 1_200_00, "INV-77B", po=None), agent_id="ap")
+    assert d.verdict is Verdict.GO, [f.message for f in d.findings]
+
+
+@pytest.mark.parametrize("number", ["INV", "#", "No.", "Invoice", "  "])
+def test_invoice_number_with_no_number_in_it_is_refused(gw, number):
+    """Audit H-1 (P2): these normalised to an empty key, which skipped the duplicate check entirely."""
+    from agent_checkpoint.gateway import CheckpointError
+    with pytest.raises(CheckpointError) as e:
+        gw.submit(pay("E1", 2_000_00, number, po=None), agent_id="ap")
+    assert e.value.status == 422
+    assert gw.org.store.payments() == [] and gw.org.ledger.find("E1", "rejected")
+
+
 def test_duplicate_while_first_is_waiting_for_approval(gw):
     first = gw.submit(pay("R1", 12_000_00, "INV-9", "PO-BIG"), agent_id="ap")
     assert first.verdict is Verdict.PAUSE
@@ -217,3 +244,62 @@ def test_check_failure_fails_closed(gw, monkeypatch):
     d = gw.submit(pay(), agent_id="ap")
     assert d.verdict is Verdict.BLOCK and "checkpoint_error" in checks(d)
     assert gw.org.store.payments() == []
+
+
+def test_bills_just_under_the_limit_spaced_past_the_short_window_still_pause(gw, clock):
+    """Audit M-1 (poc_split): eight bills of about $9,999 four days apart all went through with no human."""
+    verdicts = []
+    for i in range(8):
+        d = gw.submit(pay(f"S{i}", 9_999_00 - i * 100, f"INV-S{i}", po="PO-BIG"), agent_id="ap")
+        verdicts.append(d.verdict)
+        if d.ticket_id:
+            break
+        clock.advance(days=4)
+    assert verdicts[0] is Verdict.GO and verdicts[1] is Verdict.PAUSE
+    assert "split_payment" in checks(d)
+
+
+def test_regular_small_bills_to_one_vendor_are_not_a_split(gw, clock):
+    for i in range(8):
+        d = gw.submit(pay(f"S{i}", 2_400_00, f"INV-S{i}", po="PO-BIG"), agent_id="ap")
+        assert "split_payment" not in checks(d), [f.message for f in d.findings]
+        clock.advance(days=4)
+
+
+def test_three_large_bills_in_a_month_that_add_up_past_the_limit_pause(gw, clock):
+    for i in range(3):
+        d = gw.submit(pay(f"S{i}", 8_000_00 + i * 100, f"INV-S{i}", po="PO-BIG"), agent_id="ap")
+        clock.advance(days=10)
+    assert d.verdict is Verdict.PAUSE and "split_payment" in checks(d)
+
+
+def test_a_check_that_runs_too_long_blocks(gw, monkeypatch):
+    """Resilience: a check is time-boxed. Past CHECK_SECONDS the action is blocked (fail closed)."""
+    import time
+
+    import agent_checkpoint.checks as checks_mod
+
+    def slow_check(req, ctx):
+        time.sleep(0.3)
+        return []
+    monkeypatch.setattr(checks_mod, "CHECK_SECONDS", 0.1)
+    monkeypatch.setattr(checks_mod, "CHECKS", (slow_check,) + checks_mod.CHECKS)
+    d = gw.submit(pay(), agent_id="ap")
+    assert d.verdict is Verdict.BLOCK and "checkpoint_timeout" in checks(d) and gw.org.store.payments() == []
+
+
+def test_a_runaway_query_inside_a_check_is_interrupted(gw, monkeypatch):
+    import time
+
+    import agent_checkpoint.checks as checks_mod
+
+    def heavy_check(req, ctx):
+        ctx.store.q("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT COUNT(*) FROM c")
+        return []
+    monkeypatch.setattr(checks_mod, "CHECK_SECONDS", 0.2)
+    monkeypatch.setattr(checks_mod, "CHECKS", (heavy_check,) + checks_mod.CHECKS)
+    started = time.monotonic()
+    d = gw.submit(pay(), agent_id="ap")
+    assert time.monotonic() - started < 3
+    assert d.verdict is Verdict.BLOCK and "checkpoint_error" in checks(d)
+    assert gw.org.store.vendor("V1") is not None  # the connection is still usable afterwards

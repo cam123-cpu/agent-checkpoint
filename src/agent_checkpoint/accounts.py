@@ -204,6 +204,10 @@ class Accounts:
         if disabled:
             self._q("DELETE FROM sessions WHERE email = ?", (email.lower(),))
 
+    def is_disabled(self, email: str) -> bool:
+        rows = self._q("SELECT disabled FROM users WHERE email = ?", (email.strip().lower(),))
+        return bool(rows and rows[0][0])
+
     def org_of(self, email: str) -> str | None:
         rows = self._q("SELECT org_id FROM users WHERE email = ?", (email.strip().lower(),))
         return rows[0][0] if rows else None

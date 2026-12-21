@@ -53,3 +53,18 @@ def test_policy_file_is_validated(tmp_path):
     p = tmp_path / "orgs" / "acme" / "policy.json"
     p.write_text(p.read_text().replace('"mode": "shadow"', '"mode": "yolo"'))
     assert main(h + ["verify", "acme"]) == 2
+
+
+def test_fraud_reports_can_be_reviewed_and_withdrawn(tmp_path, capsys):
+    h = ["--home", str(tmp_path)]
+    assert main(h + ["create-org", "acme", "--name", "Acme"]) == 0
+    from agent_checkpoint.tenancy import Registry
+    Registry(str(tmp_path)).intel().report("acme", domain="evil.example")
+    capsys.readouterr()
+    assert main(h + ["fraud-reports"]) == 0
+    shown = capsys.readouterr().out
+    assert "acme" in shown and "domain" in shown and "evil.example" not in shown  # domains are kept as keyed hashes
+    assert main(h + ["withdraw-fraud-report", "acme", "--domain", "evil.example"]) == 0
+    assert Registry(str(tmp_path)).intel().domain_reports("evil.example") == 0
+    log = Registry(str(tmp_path)).gateway("acme").org.ledger.entries("fraud_report_withdrawn")
+    assert len(log) == 1 and log[0]["body"]["domains"] == ["evil.example"]

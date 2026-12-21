@@ -9,7 +9,9 @@ company on one say-so is a liability, not a moat:
 
 * Your own company's report blocks, for your company. You saw the fraud.
 * One report from another company only pauses: a person looks before money moves.
-* Reports from two or more other companies block.
+* Reports from two or more other companies block, except for an account or domain in the company's
+  own vendor list, which other companies' reports can only pause (see `check_fraud_network`).
+* A report counts for `REPORT_DAYS`, then lapses. `reports()` lets an operator review the list.
 * Free-mail and shared domains (gmail.com, outlook.com...) are never listed: one fraudster there
   would put millions of real senders on the list.
 * A company can withdraw its own report, and that is in its audit log.
@@ -26,7 +28,7 @@ import hashlib
 import hmac
 import sqlite3
 import threading
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from .store import norm_account
 
@@ -46,6 +48,10 @@ CREATE TABLE IF NOT EXISTS reports (
 );
 """
 
+REPORT_DAYS = 365        # a report older than this no longer counts
+BLOCK_AT = 2             # reports from this many different companies block; fewer only pause
+LOCK_SECONDS = 2.0
+
 
 def shared_domain(domain: str) -> bool:
     d = (domain or "").lower().strip().rstrip(".")
@@ -58,7 +64,9 @@ class Intel:
             raise ValueError("intel key must be at least 32 bytes")
         self._key = key
         self._lock = threading.Lock()
-        self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=10)
+        # A locked network database must not stall a payment for long: wait 2 seconds at most, then the check fails
+        # and the action is blocked (fail closed).
+        self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=2)
         self.db.executescript(SCHEMA)
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(reports)")}
         if "withdrawn_at" not in cols:
@@ -70,14 +78,27 @@ class Intel:
         # The kind is part of the hashed text, so an account and a domain can never collide.
         return hmac.new(self._key, f"{kind}:{v}".encode(), hashlib.sha256).hexdigest()
 
+    def _read(self, sql: str, params: tuple = ()) -> list[tuple]:
+        """One shared connection serves every request thread, and concurrent cursors on it interleave. Reads take
+        the lock too, but give up after LOCK_SECONDS: the check then fails and the action is blocked (fail closed)."""
+        if not self._lock.acquire(timeout=LOCK_SECONDS):
+            raise TimeoutError("the fraud network is busy")
+        try:
+            return self.db.execute(sql, params).fetchall()
+        finally:
+            self._lock.release()
+
     def _migrate_plain_domains(self) -> None:
         """Earlier versions kept domains readable and accounts hashed without a kind prefix."""
         with self._lock:
-            done = self.db.execute("SELECT name FROM sqlite_master WHERE name = 'intel_meta'").fetchone()
-            if done:
+            done = "SELECT name FROM sqlite_master WHERE name = 'intel_meta'"
+            if self.db.execute(done).fetchone():
                 return
             self.db.execute("BEGIN IMMEDIATE")
             try:
+                if self.db.execute(done).fetchone():  # another process upgraded it while we waited
+                    self.db.execute("COMMIT")
+                    return
                 self.db.execute("CREATE TABLE intel_meta (version INTEGER NOT NULL)")
                 rows = self.db.execute("SELECT kind, value, org_id FROM reports").fetchall()
                 for kind, value, org_id in rows:
@@ -134,20 +155,33 @@ class Intel:
         return n
 
     def standing(self, kind: str, value: str, org_id: str = "") -> tuple[bool, int]:
-        """(reported by this company, number of other companies that reported it), withdrawn reports excluded."""
+        """(reported by this company, number of other companies that reported it). Withdrawn and lapsed don't count."""
         if not value or (kind == "account" and not norm_account(value)) or (kind == "domain" and shared_domain(value)):
             return False, 0
         vals = self._values(kind, value)
         current, legacy = vals[0], vals[-1]  # the same value twice for domains
-        orgs = {r[0] for r in self.db.execute(
-            "SELECT org_id FROM reports WHERE kind = ? AND value IN (?, ?) AND withdrawn_at IS NULL",
-            (kind, current, legacy))}
+        orgs = {r[0] for r in self._read(
+            "SELECT org_id FROM reports WHERE kind = ? AND value IN (?, ?) AND withdrawn_at IS NULL AND at >= ?",
+            (kind, current, legacy, self._since()))}
         return org_id in orgs, len(orgs - {org_id})
 
+    @staticmethod
+    def _since() -> str:
+        return (datetime.now(UTC) - timedelta(days=REPORT_DAYS)).isoformat()
+
     def account_reports(self, account: str) -> int:
+        """How many different companies reported this account (reports that haven't lapsed)."""
         own, others = self.standing("account", account)
         return others + own
 
     def domain_reports(self, domain: str) -> int:
         own, others = self.standing("domain", domain)
         return others + own
+
+    def reports(self, org_id: str | None = None) -> list[dict]:
+        """For review: every report not withdrawn (values only as their keyed hash), newest first."""
+        sql = ("SELECT kind, value, org_id, at FROM reports WHERE withdrawn_at IS NULL"
+               + (" AND org_id = ?" if org_id else "") + " ORDER BY at DESC")
+        since = self._since()
+        return [{"kind": k, "value": v, "org_id": o, "at": a, "lapsed": a < since}
+                for k, v, o, a in self._read(sql, (org_id,) if org_id else ())]

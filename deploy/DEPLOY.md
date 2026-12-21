@@ -45,6 +45,7 @@ python3 deploy/external_check.py https://checkpoint.example.com
 ```bash
 pip install agent-checkpoint            # or: pip install -e . from the repo
 export CHECKPOINT_HOME=/srv/checkpoint  # data folder: keep it on an encrypted disk, back it up
+export CHECKPOINT_LEDGER_KEY_DIR=/etc/checkpoint/ledger-keys   # audit-log keys, outside the data folder
 agent-checkpoint create-org acme --name "Acme Manufacturing"
 agent-checkpoint add-user acme cfo@acme.com --role admin
 agent-checkpoint serve --host 127.0.0.1 --port 8077 --force-https \
@@ -56,10 +57,25 @@ Run it under systemd as its own unprivileged user (`deploy/agent-checkpoint.serv
 read (`agent-checkpoint move-keys` moves an existing install). Back the keys up separately from the
 databases, and never into the same place. `agent-checkpoint doctor` checks this.
 
+Keep the ledger (audit log) keys out of the data folder: with `CHECKPOINT_LEDGER_KEY_DIR` set, each
+company's key is created as `<org_id>.key` there. For a company created before, move
+`orgs/<id>/ledger.key` to `$CHECKPOINT_LEDGER_KEY_DIR/<id>.key` (the server refuses to start that
+company if the two copies differ, and warns while a copy is left in the data folder). Make that
+folder readable by the checkpoint's user and not writable by whoever can write the data folder. Then
+add `"publish_head": true` (and optionally `"publish_head_minutes": 60`) to `orgs/<id>/notify.json`
+so the latest hash goes to the webhook's channel, where the operator can't edit it.
+
 ## 2. TLS with Caddy
 
 Use `deploy/Caddyfile`. Caddy gets certificates from Let's Encrypt automatically. The checkpoint
 believes `X-Forwarded-For` and `X-Forwarded-Proto` only from `--trusted-proxy` addresses.
+
+Keep the checkpoint behind a proxy that buffers whole requests (Caddy and nginx do by default) and
+don't expose port 8077 directly. The server runs one thread per connection and protects itself
+(200 connections at most, 32 per address, request headers within 20 seconds and a body within 30,
+the longest-waiting idle connection closed to make room when full), but trusted proxy addresses are
+exempt from the per-address limit, so slow-client protection for the public internet belongs at
+the proxy.
 
 ## 3. Bot protection with Cloudflare (free plan is enough)
 

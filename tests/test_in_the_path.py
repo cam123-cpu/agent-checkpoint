@@ -145,7 +145,7 @@ def test_cli_partner_verification_needs_no_data_folder(gw, clock, tmp_path, caps
     doc = gw.release_run(out["run_id"], "cfo@acme.com")
     (tmp_path / "pub.pem").write_text(gw.org.signer.public_pem())
     (tmp_path / "release.json").write_text(json.dumps(doc))
-    (tmp_path / "run.csv").write_text(FILE)
+    (tmp_path / "run.csv").write_text(FILE, newline="")
     args = ["verify-release", str(tmp_path / "release.json"), "--public-key", str(tmp_path / "pub.pem"),
             "--file", str(tmp_path / "run.csv"), "--used", str(tmp_path / "used.txt")]
     assert main(args) == 0 and '"release_lines"' in capsys.readouterr().out

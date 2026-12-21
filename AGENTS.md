@@ -17,7 +17,7 @@ This code decides whether money moves. Read this before changing anything.
    ```
 4. **Report the simulation numbers** in the pull request if you touched `checks.py`, `gateway.py`,
    `importers.py` or `simulate.py`. Baseline (enforce mode, 10 seeds): 113/120 incidents stopped,
-   1/536 clean actions interrupted (0.2%), 68/68 holds paused.
+   3/536 clean actions interrupted (0.6%), 68/68 holds paused.
 
 ## Invariants: never weaken these (each is guarded by a test)
 
@@ -43,7 +43,7 @@ This code decides whether money moves. Read this before changing anything.
 | Bank details and stored requests are encrypted; the audit log keeps last-4 only | `test_bank_details_encrypted_at_rest` |
 | The audit log is append-only and tamper-evident | `tests/test_ledger.py` |
 | Fraud reports never include the vendor's or the company's own domains, or free-mail domains | `test_our_own_forwarding_domain_is_never_reported`, `test_free_mail_is_never_listed` |
-| One other company's fraud report only pauses; two or more, or your own, block; a report can be withdrawn | `test_rejected_as_fraud_protects_every_company`, `test_a_report_can_be_withdrawn_and_it_is_logged` |
+| One other company's fraud report only pauses; two or more, or your own, block; other companies' reports can never block an account or domain in your own vendor list; a report can be withdrawn | `test_rejected_as_fraud_protects_every_company`, `test_a_report_can_be_withdrawn_and_it_is_logged` |
 | Secrets can live apart from the data, never inside it | `test_move_keys_then_everything_still_opens`, `test_keys_folder_inside_the_data_folder_is_refused` |
 | Admins always need two-step (no turning it off); via SSO only with a second factor in `amr` | `test_admins_always_need_two_step`, `test_admins_need_a_second_factor_at_the_provider` |
 | The deployed server passes deploy/external_check.py | `test_the_server_passes_its_own_outside_check` |

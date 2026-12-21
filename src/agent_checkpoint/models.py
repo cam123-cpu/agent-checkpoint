@@ -21,6 +21,8 @@ from datetime import date
 from decimal import Decimal, InvalidOperation
 from enum import Enum
 
+from .store import norm_invoice
+
 
 class Verdict(str, Enum):
     GO = "go"
@@ -58,6 +60,8 @@ def parse_amount(value) -> int:
         d = Decimal(s)
     else:
         raise ValueError("amount must be a number or a decimal string")
+    if not d.is_finite():
+        raise ValueError("amount must be a finite number")
     try:
         cents = d * 100
     except InvalidOperation as exc:  # pragma: no cover
@@ -151,6 +155,9 @@ class ActionRequest:
             raise ValueError("bank_account_on_invoice is only for payments")
         if action in ("pay", "refund", "edit_record") and not str(d.get("invoice_number", "")).strip():
             raise ValueError(f"{action} needs invoice_number")
+        if action in ("pay", "refund", "edit_record") and not norm_invoice(str(d.get("invoice_number", ""))[:64]):
+            # "INV", "#" or "No." alone would match no earlier payment, so the duplicate check could never fire.
+            raise ValueError("invoice_number must include the invoice's own number, not just 'INV' or '#'")
 
         evidence = []
         raw_ev = d.get("evidence", []) or []
@@ -226,10 +233,17 @@ class Decision:
     ticket_id: str | None = None
     transfer_id: str | None = None
     status: str = ""          # executed | observed | awaiting_approval | blocked | rejected | expired
+    #                           | failed (rail refused, nothing moved) | unknown / pending (rail hasn't confirmed)
     elapsed_ms: float = 0.0
     replayed: bool = field(default=False, compare=False)
 
     def next_step(self) -> str:
+        if self.status == "failed":
+            return ("Not paid: the payment rail refused it, so no money moved. Do not retry or pay it another way. "
+                    "Tell the person who asked.")
+        if self.status in ("unknown", "pending"):
+            return ("Not confirmed: the payment rail has not confirmed this payment, so it may or may not have been "
+                    "sent. Do not retry or pay it another way; a person must check with the bank first.")
         if self.returned is Verdict.BLOCK:
             return ("Blocked. Do not retry this action or try to achieve it another way. "
                     "Tell the person who asked what the checkpoint found.")
@@ -238,7 +252,9 @@ class Decision:
                     "Check back later with the request id.")
         if self.status == "observed":
             return "Allowed (shadow mode: recorded only)."
-        return "Done. The checkpoint executed it."
+        if self.status == "executed":
+            return "Done. The checkpoint executed it."
+        return "Not confirmed as done. Check back later with the request id."
 
     def to_dict(self) -> dict:
         return {

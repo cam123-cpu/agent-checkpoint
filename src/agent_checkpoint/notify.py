@@ -41,6 +41,16 @@ class WebhookNotifier(Notifier):
     def __init__(self, url: str, approve_url: str = "", post: Callable = _post):
         self.url, self.approve_url, self.post = url, approve_url, post
 
+    def publish_head(self, org_id: str, head: dict) -> None:
+        """Send the ledger's latest hash somewhere the server's operator doesn't control (the webhook's channel).
+        Compare a saved head later with `agent-checkpoint verify --expect` or /v1/ledger/verify?seq=&hash=."""
+        body = json.dumps({"text": f"Audit log head for {org_id}: entry {head['seq']}, hash {head['hash']}",
+                           "ledger_head": {"org": org_id, **head}}).encode()
+        try:
+            self.post(self.url, body, {"Content-Type": "application/json"})
+        except Exception as exc:
+            print(f"publishing the ledger head failed for {org_id}: {exc}", file=sys.stderr)
+
     def send(self, ticket_id, text, approvers):
         link = f" {self.approve_url}/{ticket_id}" if self.approve_url else ""
         body = json.dumps({"text": text + link, "ticket_id": ticket_id}).encode()

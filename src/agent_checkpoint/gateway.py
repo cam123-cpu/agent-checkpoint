@@ -19,23 +19,25 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sqlite3
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 
-from .checks import Context, _sender_strings, domain_of, evaluate, learned_weights
+from .checks import Context, IntelSnapshot, _sender_strings, domain_of, evaluate, intel_snapshot, learned_weights
 from .intel import Intel, shared_domain
 from .ledger import Ledger
 from .models import RANK, ActionRequest, Decision, Finding, Verdict, money
 from .notify import Notifier
-from .policy import Policy
+from .policy import Policy, norm_person
 from .rails import Rail
 from .receipts import ReceiptError, Signer
 from .release import account_tag
 from .release import sign as sign_doc
-from .store import Payment, Store, last4, norm_account, norm_invoice
+from .store import Payment, Store, StoreBusy, last4, norm_account, norm_invoice
 
 
 class CheckpointError(Exception):
@@ -70,6 +72,10 @@ def phone_message(org: Org, req: ActionRequest, findings) -> str:
     reasons = "; ".join(f.message for f in findings if f.verdict is Verdict.PAUSE)
     return f"{org.name}: agent {req.agent_id} wants to {verb} {who}. {reasons}. Approve?"
 
+
+# Request ids the checkpoint makes itself: payment-run lines, bank changes made in the app, imported history.
+# An agent using one could collide with them and have its payment reported as a payment-run line.
+RESERVED_IDS = ("run-", "bank-", "hist-")
 
 _ACCOUNTISH = re.compile(r"\b(?=[A-Za-z0-9 ]*\d{6})[A-Za-z]{0,4}\d[\dA-Za-z ]{7,40}\d\b")
 
@@ -106,6 +112,17 @@ def _run_row(row: dict) -> dict:
             "account_in_file": last4(row["bank_account"]) if row.get("bank_account") else ""}
 
 
+@dataclass
+class _Pending:
+    """A money movement recorded in the books, waiting to be sent to the rail."""
+    req: ActionRequest
+    approved_by: list[str]
+    now: datetime
+    receipt: dict
+    payee: str
+    po_number: str
+
+
 def _findings_from(rows) -> tuple[Finding, ...]:
     return tuple(Finding(f["check"], Verdict(f["verdict"]), f["message"], f.get("weight", 0.0)) for f in rows)
 
@@ -114,33 +131,47 @@ class Gateway:
     def __init__(self, org: Org, clock: Callable[[], datetime] = utcnow):
         self.org = org
         self.clock = clock
+        self.person_disabled: Callable[[str], bool] = lambda person: False  # set by Registry from web accounts
+        self.refresh: Callable[[], None] = lambda: None  # set by Registry: picks up policy.json edited elsewhere
+        # Optional: send the ledger head somewhere the operator doesn't control (notify.json publish_head).
+        self.head_publisher: Callable[[str, dict], None] | None = None
+        self.publish_head_seconds = 3600.0
+        self._published: tuple[int, float] = (0, float("-inf"))
 
     # --- agents -----------------------------------------------------------------------
 
     def submit(self, raw: dict, *, agent_id: str, actor: str = "agent") -> Decision:
+        self.refresh()
         org, start, now = self.org, time.perf_counter(), self.clock()
         try:
             req = ActionRequest.from_dict(raw, agent_id=agent_id, on=now.date())
+            if actor == "agent" and req.request_id.lower().startswith(RESERVED_IDS):
+                raise ValueError(f"request_id may not start with {', '.join(RESERVED_IDS)} (the checkpoint uses those)")
         except ValueError as exc:
             rid = str(raw.get("request_id", "-"))[:128] if isinstance(raw, dict) else "-"
             org.ledger.append("rejected", rid, {"agent_id": agent_id, "error": str(exc)})
             raise CheckpointError(422, str(exc)) from exc
 
-        notify = None
-        with org.store.tx():
+        notify = pending = None
+        intel = self._intel_for(req, now)  # before the lock: a slow network database must not hold the books
+        with self._tx():
             previous = org.ledger.find(req.request_id, "decision")
             if previous is not None:
-                old = ActionRequest.from_stored(org.store.get_request(req.request_id))
+                stored = org.store.get_request(req.request_id)
+                if stored is None:  # the decision was logged but its books write was lost: never guess
+                    raise CheckpointError(409, "request_id was already used and its record is incomplete; "
+                                               "use a new request_id")
+                old = ActionRequest.from_stored(stored)
                 if old.agent_id != agent_id or old.fingerprint() != req.fingerprint():
                     raise CheckpointError(409, "request_id was already used for a different action")
                 return self._replay(previous)
 
             org.store.note_activity(agent_id, now)
             ctx = Context(
-                store=org.store, policy=org.policy, now=now, intel=org.intel, org_id=org.org_id, actor=actor,
+                store=org.store, policy=org.policy, now=now, intel=intel, org_id=org.org_id, actor=actor,
                 spent_today_cents=org.store.spent_on(agent_id, req.on),
                 recent_actions=org.store.activity_since(agent_id, now - timedelta(minutes=1)) - 1,
-                weights=learned_weights(org.store.tickets("approved") + org.store.tickets("rejected")),
+                weights=learned_weights(org.store.closed_ticket_findings()),
             )
             verdict, risk, findings = evaluate(req, ctx)
             mode = org.policy.mode
@@ -154,21 +185,40 @@ class Gateway:
                 notify = (d.ticket_id, phone_message(org, req, findings))
             elif returned is Verdict.BLOCK:
                 d.status = "blocked"
-            d.elapsed_ms = (time.perf_counter() - start) * 1000
             full = req.to_dict()
             org.store.save_request(full)
-            org.ledger.append("decision", req.request_id, {
-                **d.to_dict(), "request": masked_request(full, org.store.crypto),
-                "request_sha256": hashlib.sha256(json.dumps(full, sort_keys=True).encode()).hexdigest(),
-                "findings_full": self._rows(findings)})
+            done = None
             if returned is Verdict.GO:
                 # Shadow tells the agent to go on. A block is still not written into the books: not the
                 # vendor's account, not the payment, and not the purchase order it would have used up.
                 # Those writes are what a later enforce-mode payment would trust.
-                d.status, d.transfer_id = self._execute(req, [], now, apply_books=verdict is not Verdict.BLOCK)
+                pending, done = self._prepare(req, [], now, apply_books=verdict is not Verdict.BLOCK)
+            d.elapsed_ms = (time.perf_counter() - start) * 1000
+            # The ledger is written last, so nothing after it in this transaction can fail and leave the
+            # ledger saying something the books don't.
+            org.ledger.append("decision", req.request_id, {
+                **d.to_dict(), "request": masked_request(full, org.store.crypto),
+                "request_sha256": hashlib.sha256(json.dumps(full, sort_keys=True).encode()).hexdigest(),
+                "findings_full": self._rows(findings)})
+            if done:
+                org.ledger.append("executed", req.request_id, done)
+                d.status = done["status"]
+        if pending:
+            d.status, d.transfer_id = self._finish(pending)  # outside the lock: the rail may be slow
+            if d.status != "executed":
+                d.returned = Verdict.BLOCK
         if notify:
             org.notifier.send(*notify, org.policy.approvers)
+        self.publish_head()
         return d
+
+    def _approver(self, person: str, what: str) -> str:
+        """The one test of who may act as an approver, under the current policy: returns the normalised identity."""
+        self.refresh()
+        person = norm_person(person)
+        if person not in self.org.policy.approvers or self.person_disabled(person):
+            raise CheckpointError(403, f"only approvers can {what}")
+        return person
 
     # --- people (web app) -------------------------------------------------------------
 
@@ -187,9 +237,15 @@ class Gateway:
         transaction that is always rolled back: each row that would be paid is recorded *temporarily*, so a
         later row in the same file is seen as a duplicate or a split, and then nothing is kept.
         """
+        self.refresh()
         org, now = self.org, self.clock()
         results = []
-        weights = learned_weights(org.store.tickets("approved") + org.store.tickets("rejected"))
+        weights = learned_weights(org.store.closed_ticket_findings())
+        intel = None
+        if org.intel is not None:  # every account the file could pay, read before the lock
+            accounts = [r.get("bank_account", "") for r in rows]
+            accounts += [v.bank_account for v in (org.store.vendor(r["vendor_id"]) for r in rows) if v]
+            intel = IntelSnapshot(org.intel, org.org_id, accounts)
         with org.store.scratch():
             for row in rows:
                 raw = {"request_id": f"run-L{row['line']}", "action": "pay", "vendor_id": row["vendor_id"],
@@ -208,7 +264,7 @@ class Gateway:
                 except ValueError as exc:
                     results.append({**_run_row(row), "verdict": "block", "risk": 100, "reasons": [str(exc)]})
                     continue
-                ctx = Context(org.store, org.policy, now, org.intel, org.org_id, weights=weights, actor="run")
+                ctx = Context(org.store, org.policy, now, intel, org.org_id, weights=weights, actor="run")
                 verdict, risk, findings = evaluate(req, ctx)
                 if row.get("invoice_missing"):
                     findings = list(findings) + [Finding("no_invoice_number", Verdict.PAUSE,
@@ -250,8 +306,11 @@ class Gateway:
 
         Bank changes are confirmed by calling the number on file and trusted senders come from the domains, so
         one person changing those would undo both controls."""
-        org, now = self.org, self.clock()
-        with org.store.tx():
+        self.refresh()
+        org, now, person = self.org, self.clock(), norm_person(person)
+        if not person or self.person_disabled(person):
+            raise CheckpointError(403, "a contact change needs the name of an active person")
+        with self._tx():
             v = org.store.vendor(vendor_id)
             if v is None:
                 raise CheckpointError(404, "no such vendor")
@@ -273,15 +332,14 @@ class Gateway:
 
     def decide_contact_change(self, change_id: str, person: str, approve: bool, note: str = "") -> dict:
         org, now = self.org, self.clock()
-        if person not in org.policy.approvers:
-            raise CheckpointError(403, "only approvers can decide contact changes")
-        with org.store.tx():
+        person = self._approver(person, "decide contact changes")
+        with self._tx():
             c = next((x for x in org.store.contact_changes(None) if x["change_id"] == change_id), None)
             if c is None:
                 raise CheckpointError(404, "no such contact change")
             if c["status"] != "open":
                 raise CheckpointError(409, f"already {c['status']}")
-            if approve and c["requested_by"].lower() == person.lower():
+            if approve and norm_person(c["requested_by"]) == person:
                 raise CheckpointError(403, "someone other than the person who asked must approve it")
             if approve and org.store.open_bank_change(c["vendor_id"]):
                 raise CheckpointError(409, "a bank change for this vendor is waiting. Decide it first.")
@@ -302,11 +360,10 @@ class Gateway:
         Only lines that were Ready are released. The file is named by its SHA-256, so a changed file has no
         release. A release is issued at most once per run and expires after policy.release_hours.
         """
-        org, now = self.org, self.clock()
-        if person not in org.policy.approvers:
-            raise CheckpointError(403, "only approvers can release a payment file")
+        now = self.clock()
+        person = self._approver(person, "release a payment file")
         # Serialized on the books database, so two requests at once can't both find no release and both issue one.
-        with org.store.tx():
+        with self._tx():
             return self._release_run(run_id, person, now)
 
     def _vendor_fp(self, vendor_id: str) -> str:
@@ -357,10 +414,9 @@ class Gateway:
         that a second person approved and that recorded the number on file. An import or a new vendor does not
         set that flag. Versions only go up; a partner keeps the newest it has seen.
         """
-        org, now = self.org, self.clock()
-        if person not in org.policy.approvers:
-            raise CheckpointError(403, "only approvers can issue the allowed-accounts list")
-        with org.store.tx():
+        now = self.clock()
+        person = self._approver(person, "issue the allowed-accounts list")
+        with self._tx():
             return self._allowed_accounts(person, now)
 
     def _allowed_accounts(self, person: str, now: datetime) -> dict:
@@ -430,16 +486,23 @@ class Gateway:
         t = self.org.store.ticket_for(rid)
         transfer = self.org.store.transfer_for(rid)
         executed = self.org.ledger.find(rid, "executed")
+        run = self.org.store.execution(rid)
         if t:
             d.status = {"open": "awaiting_approval"}.get(t["status"], t["status"])
             if t["status"] == "approved" and executed:
                 d.status, d.returned = executed["status"], Verdict.GO
+            elif t["status"] == "approved" and run:
+                d.status = run["status"]
             elif t["status"] in ("rejected", "expired", "blocked_on_recheck"):
                 d.returned = Verdict.BLOCK
         elif executed:
             d.status = executed["status"]
+        elif run:
+            d.status = run["status"]
         else:
             d.status = "blocked" if d.returned is Verdict.BLOCK else previous.get("status", "")
+        if d.returned is Verdict.GO and d.status not in ("executed", "observed"):
+            d.returned = Verdict.BLOCK  # GO is only ever reported for something the ledger shows as done
         d.transfer_id = transfer
         return d
 
@@ -447,18 +510,29 @@ class Gateway:
 
     def resolve(self, ticket_id: str, approver: str, approve: bool, note: str = "", *,
                 callback_verified: bool = False, fraud: bool = False, called_number: str = "") -> dict:
+        self.refresh()
         org, now = self.org, self.clock()
-        with org.store.tx():
+        approver = norm_person(approver)
+        pending = intel = None
+        if approve:  # read the fraud network for the re-check before taking the lock
+            before = org.store.ticket(ticket_id)
+            if before and before["status"] == "open":
+                intel = self._intel_for(ActionRequest.from_stored(before["request"]), now)
+        with self._tx():
             t = org.store.ticket(ticket_id)
             if t is None:
                 raise CheckpointError(404, "no such ticket")
             if t["status"] != "open":
                 raise CheckpointError(409, f"ticket is already {t['status']}")
             req = ActionRequest.from_stored(t["request"])
-            if approver not in org.policy.approvers:
+            if approver not in org.policy.approvers or self.person_disabled(approver):
                 raise CheckpointError(403, f"{approver} is not an approver for {org.name}")
-            if req.instructed_by and req.instructed_by.identity.lower() == approver.lower():
+            if req.instructed_by and norm_person(req.instructed_by.identity) == approver:
                 raise CheckpointError(403, "the person who asked for an action can't approve it")
+            added = org.store.vendor_added_by(req.vendor_id) if req.action in ("pay", "refund") else None
+            if added and added[0] == approver and (now.date() - added[1]).days <= org.policy.new_vendor_days:
+                raise CheckpointError(403, "you added this vendor and its bank account; for its first "
+                                           f"{org.policy.new_vendor_days} days another approver must approve payments to it")
             if now > datetime.fromisoformat(t["expires_at"]):
                 org.store.update_ticket(ticket_id, status="expired", approvals=t["approvals"])
                 org.ledger.append("human_decision", req.request_id, {"ticket_id": ticket_id, "status": "expired"})
@@ -477,7 +551,7 @@ class Gateway:
                     if _digits(called_number) != on_file:
                         raise CheckpointError(422, "Enter the number you called. It must be the number on file, not "
                                                    "one from the request.")
-                if any(a["by"] == approver for a in approvals):
+                if any(norm_person(a["by"]) == approver for a in approvals):
                     raise CheckpointError(409, "you have already approved this; a second approver is needed")
                 approvals.append({"by": approver, "at": now.isoformat(), "note": note[:500],
                                   "callback_verified": callback_verified,
@@ -492,7 +566,7 @@ class Gateway:
 
             if status == "approved":
                 # Re-check: anything that changed since the pause and now blocks wins.
-                ctx = Context(org.store, org.policy, now, org.intel, org.org_id,
+                ctx = Context(org.store, org.policy, now, intel or org.intel, org.org_id,
                               org.store.spent_on(req.agent_id, now.date()),
                               actor="person" if req.agent_id.startswith("person:") else "agent")
                 verdict, _, findings = evaluate(req, ctx)
@@ -518,18 +592,39 @@ class Gateway:
             org.ledger.append("human_decision", req.request_id, entry)
             result = {"ticket_id": ticket_id, "status": status, "approvals": len(approvals), "needed": t["needed"]}
             if status == "approved":
-                result["execution"], result["transfer_id"] = self._execute(req, [a["by"] for a in approvals], now)
+                pending, done = self._prepare(req, [a["by"] for a in approvals], now)
+                if done:
+                    org.ledger.append("executed", req.request_id, done)
+                    result["execution"], result["transfer_id"] = done["status"], None
             if status == "blocked_on_recheck" or entry.get("status") == "reopened":
                 result["reasons"] = entry["recheck"]
                 result["reopened"] = entry.get("status") == "reopened"
-            if fraud and not approve:
+        if fraud and not approve:
+            try:
                 self._report_fraud(req)
+            except sqlite3.Error as exc:  # the rejection stands; the network can be told again later
+                org.ledger.append("fraud_report_failed", req.request_id, {"error": type(exc).__name__})
+                result["fraud_report"] = "failed"
+        if pending:
+            result["execution"], result["transfer_id"] = self._finish(pending)
+        self.publish_head()
         return result
+
+    def publish_head(self, force: bool = False) -> dict | None:
+        """Publish the ledger head if it moved and the interval has passed. Returns what was published."""
+        if self.head_publisher is None:
+            return None
+        head, now = self.org.ledger.head(), time.monotonic()
+        seq, last = self._published
+        if not force and (head["seq"] == seq or now - last < self.publish_head_seconds):
+            return None
+        self._published = (head["seq"], now)
+        self.head_publisher(self.org.org_id, head)
+        return head
 
     def report_fraud(self, request_id: str, reporter: str) -> None:
         """For blocked actions (no ticket): send what was seen to the shared fraud network."""
-        if reporter not in self.org.policy.approvers:
-            raise CheckpointError(403, "only approvers can report fraud")
+        reporter = self._approver(reporter, "report fraud")
         previous = self.org.ledger.find(request_id, "decision")
         if previous is None:
             raise CheckpointError(404, "no such request")
@@ -560,24 +655,35 @@ class Gateway:
 
     def withdraw_report(self, request_id: str, person: str, reason: str = "") -> dict:
         """Take back this company's fraud report for a request (it was the real vendor after all)."""
-        if person not in self.org.policy.approvers:
-            raise CheckpointError(403, "only approvers can withdraw a fraud report")
+        person = self._approver(person, "withdraw a fraud report")
         stored = self.org.store.get_request(request_id)
         if stored is None or self.org.intel is None:
             raise CheckpointError(404, "no such request")
         req = ActionRequest.from_stored(stored)
         accounts, domains = self._reportable(req)
-        n = sum(self.org.intel.withdraw(self.org.org_id, account=a) for a in accounts)
-        n += sum(self.org.intel.withdraw(self.org.org_id, domain=d) for d in domains)
+        n = self._withdraw(accounts, domains, request_id, person, reason)
         if not n:
             raise CheckpointError(404, "this company has no fraud report for that request")
-        self.org.ledger.append("fraud_report_withdrawn", request_id, {"by": person, "reason": reason[:500],
-                                                                      "entries": n})
         return {"request_id": request_id, "withdrawn": n}
+
+    def withdraw_listing(self, *, account: str = "", domain: str = "", by: str = "operator") -> int:
+        """The operator (command line) takes back this company's report of one account or domain."""
+        if self.org.intel is None:
+            return 0
+        return self._withdraw({account} - {""}, {domain} - {""}, "-", by, "")
+
+    def _withdraw(self, accounts: set[str], domains: set[str], request_id: str, by: str, reason: str) -> int:
+        n = sum(self.org.intel.withdraw(self.org.org_id, account=a) for a in accounts)
+        n += sum(self.org.intel.withdraw(self.org.org_id, domain=d) for d in domains)
+        if n:
+            self.org.ledger.append("fraud_report_withdrawn", request_id, {
+                "by": by, "reason": reason[:500], "entries": n, "accounts": sorted(last4(a) for a in accounts),
+                "domains": sorted(domains)})
+        return n
 
     def expire(self) -> list[str]:
         now, done = self.clock(), []
-        with self.org.store.tx():
+        with self._tx():
             for t in self.org.store.tickets("open"):
                 if now > datetime.fromisoformat(t["expires_at"]):
                     self.org.store.update_ticket(t["ticket_id"], status="expired", approvals=t["approvals"])
@@ -595,8 +701,7 @@ class Gateway:
             vendor = self.org.store.vendor(req.vendor_id)
             return vendor.bank_account if vendor else ""
         if req.action == "refund":
-            key = norm_invoice(req.invoice_number)
-            originals = [p for p in self.org.store.payments(req.vendor_id, "pay") if p.invoice_key == key]
+            originals = self.org.store.payments_for_invoice(req.vendor_id, norm_invoice(req.invoice_number), "pay")
             return originals[0].bank_account if originals else req.bank_account
         return ""
 
@@ -609,38 +714,101 @@ class Gateway:
         return [{"check": f.check, "verdict": f.verdict.value, "message": f.message, "weight": f.weight}
                 for f in findings]
 
-    def _execute(self, req: ActionRequest, approved_by: list[str], now: datetime, *,
-                 apply_books: bool = True) -> tuple[str, str | None]:
+    def _intel_for(self, req: ActionRequest, now: datetime) -> IntelSnapshot | None:
+        try:
+            return intel_snapshot(req, Context(self.org.store, self.org.policy, now, self.org.intel, self.org.org_id))
+        except StoreBusy as exc:
+            raise CheckpointError(503, str(exc)) from exc
+
+    @contextmanager
+    def _tx(self):
+        try:
+            with self.org.store.tx():
+                yield
+        except StoreBusy as exc:
+            raise CheckpointError(503, str(exc)) from exc
+
+    def _prepare(self, req: ActionRequest, approved_by: list[str], now: datetime, *,
+                 apply_books: bool = True) -> tuple[_Pending | None, dict | None]:
+        """Inside the write lock. A money movement in enforce mode is recorded as pending (books and
+        `executions`) and returned for `_finish` to send once the lock is released; everything else is
+        applied here and returned as the `executed` ledger entry to write."""
         org, store = self.org, self.org.store
         vendor = store.vendor(req.vendor_id)
         shadow = org.policy.mode == "shadow"
         key = norm_invoice(req.invoice_number)
-        transfer_id = None
         if req.action in ("pay", "refund"):
-            payee = self._payee(req) or req.bank_account_on_invoice
+            # The account on an invoice is recorded only when shadow mode sees a vendor that isn't on file. For a
+            # vendor on file, money goes to the account on file or nowhere.
+            payee = self._payee(req) or (req.bank_account_on_invoice if vendor is None else "")
+            payment = Payment(req.request_id, req.agent_id, req.vendor_id, key, req.amount_cents, norm_account(payee),
+                              req.on, req.action, "observed" if shadow else "rail")
+            po = req.po_number if req.action == "pay" else ""
             if not shadow:
                 receipt = org.signer.issue(request_id=req.request_id, action=req.action, vendor_id=req.vendor_id,
                                            amount_cents=req.amount_cents, payee_account=payee, invoice_key=key,
                                            approved_by=approved_by, now=now)
-                try:
-                    transfer_id = org.rail.execute(receipt, payee_account=payee, amount_cents=req.amount_cents,
-                                                   now=now)
-                except ReceiptError as exc:
-                    org.ledger.append("execution_failed", req.request_id, {"error": str(exc)})
-                    return "failed", None
+                store.record_payment(payment, po_number=po)  # held now: a copy arriving meanwhile is a duplicate
+                store.start_execution(req.request_id, receipt["body"]["receipt_id"], now)
+                return _Pending(req, approved_by, now, receipt, payee, po), None
             if apply_books:
-                store.record_payment(Payment(req.request_id, req.agent_id, req.vendor_id, key, req.amount_cents,
-                                             norm_account(payee), req.on, req.action,
-                                             "observed" if shadow else "rail"),
-                                     po_number=req.po_number if req.action == "pay" else "")
+                store.record_payment(payment, po_number=po)
         elif req.action == "change_bank" and vendor and apply_books:
             store.set_bank(req.vendor_id, req.bank_account, req.on)
-        status = "observed" if shadow else "executed"
+        return None, self._done(req, approved_by, "observed" if shadow else "executed", None, apply_books, vendor)
+
+    @staticmethod
+    def _done(req: ActionRequest, approved_by: list[str], status: str, transfer_id: str | None, apply_books: bool,
+              vendor) -> dict:
         done = {
             "agent_id": req.agent_id, "action": req.action, "on": req.on.isoformat(), "status": status,
             "approved_by": approved_by, "transfer_id": transfer_id, "books_changed": bool(apply_books),
         }
         if req.action == "change_bank":
             done["bank_change_applied"] = bool(vendor and apply_books)
-        org.ledger.append("executed", req.request_id, done)
-        return status, transfer_id
+        return done
+
+    def _finish(self, p: _Pending) -> tuple[str, str | None]:
+        """Outside the write lock: ask the rail to move the money, then record what happened.
+
+        The rail refusing the receipt means nothing moved: the payment comes out of the books. Any other
+        failure (a timeout, a crash) means we don't know: the payment stays in the books, so the same invoice
+        can't be paid again, and the request reports `unknown` until a person checks with the bank.
+        """
+        org, store, rid = self.org, self.org.store, p.req.request_id
+        try:
+            transfer_id = org.rail.execute(p.receipt, payee_account=p.payee, amount_cents=p.req.amount_cents, now=p.now)
+        except ReceiptError as exc:
+            with self._tx():
+                store.remove_payment(rid, p.po_number)
+                store.finish_execution(rid, "failed", str(exc))
+                org.ledger.append("execution_failed", rid, {"error": str(exc)})
+            return "failed", None
+        except Exception as exc:  # outcome unknown: keep it in the books, never report it as done
+            with self._tx():
+                store.finish_execution(rid, "unknown", type(exc).__name__)
+                org.ledger.append("execution_unknown", rid, {
+                    "error": type(exc).__name__, "receipt_id": p.receipt["body"]["receipt_id"],
+                    "next_step": "check with the bank whether the money moved before paying this invoice again"})
+            return "unknown", None
+        try:
+            with self._tx():
+                store.finish_execution(rid, "executed")
+                org.ledger.append("executed", rid, self._done(p.req, p.approved_by, "executed", transfer_id, True, None))
+        except (CheckpointError, sqlite3.Error):
+            # The rail took it but the books couldn't be updated. Still "pending" there, so it can't be paid again.
+            return "unknown", transfer_id
+        return "executed", transfer_id
+
+    def recover(self, older_than: timedelta = timedelta(minutes=15)) -> list[str]:
+        """At start: a payment still `pending` long after it was handed to the rail means the process died in
+        between. Nobody knows whether the money moved, so it becomes `unknown`: never sent again, never done."""
+        store = self.org.store
+        with self._tx():
+            stuck = store.pending_executions(self.clock() - older_than)
+            for rid, receipt_id in stuck:
+                store.finish_execution(rid, "unknown", "stopped before the bank's answer was recorded")
+                self.org.ledger.append("execution_unknown", rid, {
+                    "error": "stopped before the bank's answer was recorded", "receipt_id": receipt_id,
+                    "next_step": "check with the bank whether the money moved before paying this invoice again"})
+        return [rid for rid, _ in stuck]
