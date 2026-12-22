@@ -904,7 +904,7 @@ class Gateway:
             return block("refund_exceeds", f"Refunds to account {last4(account)} would total "
                                            f"{money(back + req.amount_cents)}, more than the {money(went)} known to have "
                                            "been paid there")
-        if any(p.via in ("observed", "released") for p in matched):
+        if any(p.via in ("observed", "released", "imported") for p in matched):   # not paid by us
             return account, [Finding("refund_original_not_seen", Verdict.PAUSE,
                                      "The checkpoint didn't make the original payment itself. Check that it was really "
                                      "sent before refunding it.", 0.5)]
