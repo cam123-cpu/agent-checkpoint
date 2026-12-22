@@ -253,7 +253,7 @@ operator points both at one network database.
 | `amount_magnitude`, `po_*`, `no_po` | block / pause | Decimal slips, overruns, wrong or exhausted POs |
 | `duplicate_payment`, `duplicate_pending`, `near_duplicate` | block / pause | Same invoice twice (`INV-0042` = `inv 42`), even while the first is awaiting approval. Numbers that read the same (`1O42`, `1042R`) within 5% of the amount pause however long ago, also across vendor records with the same bank account. The same amount within 10 days pauses unless it is the next bill of a fixed fee: two earlier payments set the rhythm, and a bill that comes early still pauses |
 | `approval_limit`, `split_payment`, `amount_outlier`, `spend_rise` | pause | Over the limit, split under it (within 3 days, or over 30 days when the bills are close to the limit), or far from the vendor's own history (robust z-score), or a 30-day total over 3 times the vendor's highest so far. Refunds count towards a split |
-| `refund_*`, `edit_paid_record` | block / pause | Refunds to new accounts, over the original, or of a payment the bank hasn't confirmed are blocked. Refunds over half of what was paid, or of an invoice paid more than once, pause. Editing paid records is blocked |
+| `refund_*`, `edit_paid_record` | block / pause | Refunds to new accounts, over the original, or of a payment the bank hasn't confirmed are blocked. Refunds over half of what was paid, of an invoice paid more than once, or of a payment the checkpoint did not make itself (imported, released or only observed), pause. A refund goes only to the account the original was paid to. Editing paid records is blocked |
 
 ### What "tamper-evident" means here
 
@@ -286,6 +286,12 @@ Edit `orgs/acme/policy.json` for limits. Add `orgs/acme/notify.json` with `{"web
 for Slack or phone push (ntfy). Start in **shadow** mode. Switch with `set-mode acme enforce` once
 the report has earned it.
 
+Payments the bank never answered for stay `unknown` and block their invoice: `unconfirmed acme` lists
+them, and two approvers settle each with `confirm-payment` (paid / not paid) after asking the bank.
+A signed release counts as paid in the books (`releases acme`); one that expired unsent is taken back
+out by two approvers with `void-release`. If the audit log can't be written, the checkpoint refuses
+new actions (503) until `verify` passes again.
+
 ## Not built yet (and what each would take)
 
 - **Live connectors.** QuickBooks/Xero/NetSuite read sync (vendor master, POs) and bill-payment
@@ -315,7 +321,7 @@ for the design.
 
 ```bash
 pip install -e ".[dev]"
-pytest -q          # 256 tests, plus a real browser when Playwright is installed: checks, approvals, receipts,
+pytest -q          # about 520 tests, plus a real browser when Playwright is installed: checks, approvals, receipts,
                    # ledger tampering, network, MCP (incl. a real stdio process), HTTP, CLI, quality bar,
                    # the security checklist, and design rules
 ruff check src tests scripts

@@ -67,7 +67,7 @@ Shared (`network/intel.db`): `reports(kind, value, org_id)`, where `value` is a 
 
 ## Performance
 
-Decisions take well under 2 ms on the simulated company (SQLite, one process). The costliest
+Decisions take about 3 ms or less on the simulated company (SQLite, one process). The costliest
 checks are the vendor-history ones (outlier, split), which are linear in that vendor's payments.
 At scale: index payments by (vendor, date), cache per-vendor statistics, and move to PostgreSQL
 with the detector's row-level security.
