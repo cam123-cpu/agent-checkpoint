@@ -29,7 +29,7 @@ from typing import Any, Protocol
 
 from . import __version__
 from .gateway import CheckpointError
-from .models import EVIDENCE_KINDS, INSTRUCTION_SOURCES, money
+from .models import EVIDENCE_KINDS, INSTRUCTION_SOURCES, check_all_text, money
 from .store import last4
 
 SUPPORTED_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -51,8 +51,10 @@ _EVIDENCE = {
     "description": "What justifies this action. Include the invoice for payments.",
     "items": {"type": "object", "additionalProperties": False, "required": ["kind", "ref"], "properties": {
         "kind": {"type": "string", "enum": list(EVIDENCE_KINDS)},
-        "ref": {"type": "string", "description": "File name, message id, document number or URL"},
-        "sender": {"type": "string", "description": "For emails: the From address exactly as received"},
+        "ref": {"type": "string", "maxLength": 300, "description": "File name, message id, document number or URL"},
+        "sender": {"type": "string", "maxLength": 320,
+                   "description": "For emails: the From address exactly as received, e.g. Name <ar@vendor.com>. "
+                                  "Leaving it out sends the action to a person"},
         "sha256": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"},
         "excerpt": {"type": "string", "maxLength": 1000, "description": "The text you relied on, quoted"},
     }},
@@ -269,6 +271,7 @@ class MCPServer:
         if not isinstance(args, dict):
             return self._tool_error("arguments must be an object")
         try:
+            check_all_text(args)
             if name == "get_action_status":
                 d = self.backend.status(str(args.get("request_id", "")))
                 return self._tool_ok(describe(d), d)

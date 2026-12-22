@@ -84,6 +84,13 @@ def test_bad_bodies(env):
         urllib.request.urlopen(req)
     assert e.value.code == 400
     assert call(base, "POST", "/v1/actions", k, {**pay("R1"), "agent_id": "someone-else"})[0] == 422
+    for constant in (b"Infinity", b"-Infinity", b"NaN"):  # audit L-1 (H1): was a 500
+        req = urllib.request.Request(base + "/v1/actions", method="POST", headers={"Authorization": f"Bearer {k}"},
+                                     data=b'{"request_id":"I1","action":"pay","vendor_id":"V1","amount":' + constant
+                                     + b',"invoice_number":"1"}')
+        with pytest.raises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(req)
+        assert e.value.code == 400
 
 
 def test_revoked_key_stops_working(env):
@@ -107,3 +114,20 @@ def test_mcp_remote_backend_over_http(env):
     r = down.call("pay_invoice", {"vendor_id": "V1", "amount": "1", "invoice_number": "I", "evidence": [
         {"kind": "invoice", "ref": "x"}], "requested_by": {"source": "human", "identity": "x"}})
     assert r["isError"] and "unreachable" in r["content"][0]["text"] and "Nothing was done" in r["content"][0]["text"]
+
+
+def test_wrong_keys_are_rate_limited_per_address_and_good_keys_still_work(env):
+    """Audit L-5 (H6): 1000 requests with made-up keys were each answered 401 and re-read keys.json."""
+    base, keys, reg = env
+    codes = [call(base, "GET", "/v1/tickets", f"apk_acme_guess{i}")[0] for i in range(40)]
+    assert codes[:30] == [401] * 30 and set(codes[30:]) == {429}
+    assert call(base, "GET", "/v1/tickets", keys["acme"]["approver"])[0] == 200
+
+
+def test_key_index_follows_keys_json_changed_by_another_process(env):
+    from agent_checkpoint.tenancy import Registry
+    base, keys, reg = env
+    assert reg.lookup(keys["acme"]["agent"])["name"] == "ap"
+    assert Registry(reg.home).revoke(keys["acme"]["agent"])  # e.g. the CLI
+    assert reg.lookup(keys["acme"]["agent"]) is None
+    assert call(base, "POST", "/v1/actions", keys["acme"]["agent"], pay("R1"))[0] == 401

@@ -204,6 +204,10 @@ class Accounts:
         if disabled:
             self._q("DELETE FROM sessions WHERE email = ?", (email.lower(),))
 
+    def is_disabled(self, email: str) -> bool:
+        rows = self._q("SELECT disabled FROM users WHERE email = ?", (email.strip().lower(),))
+        return bool(rows and rows[0][0])
+
     def org_of(self, email: str) -> str | None:
         rows = self._q("SELECT org_id FROM users WHERE email = ?", (email.strip().lower(),))
         return rows[0][0] if rows else None
@@ -254,7 +258,9 @@ class Accounts:
             self._q("INSERT INTO pending_logins VALUES (?, ?, ?, 0)", (self._h(pending), email, (now + PENDING).isoformat()))
             return LoginResult("two_step", pending)
         self._q("DELETE FROM login_failures WHERE key = ?", (f"{ip}|{email}",))
-        limited = bool(require_two_step(org) if callable(require_two_step) else require_two_step)
+        # Admins can add people, issue agent keys and change limits, so a password alone is never enough for one,
+        # whatever the company setting: until they set up two-step, all they can do is set it up.
+        limited = role == "admin" or bool(require_two_step(org) if callable(require_two_step) else require_two_step)
         return LoginResult("session", self._new_session(email, limited), User(email, org, role, limited=limited))
 
     def login_second_step(self, pending: str, code: str, ip: str) -> LoginResult:
@@ -334,7 +340,7 @@ class Accounts:
                 (self.crypto.encrypt(secret, f"users.totp_pending:{email}"), email))
         return secret
 
-    def confirm_two_step(self, email: str, code: str) -> list[str]:
+    def confirm_two_step(self, email: str, code: str, current_token: str = "") -> list[str]:
         rows = self._q("SELECT totp_pending_enc FROM users WHERE email = ?", (email,))
         if not rows or not rows[0][0]:
             raise AuthError(409, "Start setting up two-step sign-in first.")
@@ -348,11 +354,18 @@ class Accounts:
         self._q("DELETE FROM recovery_codes WHERE email = ?", (email,))
         for c in codes:
             self._q("INSERT INTO recovery_codes VALUES (?, ?)", (email, self._recovery_hash(email, c)))
-        self._q("UPDATE sessions SET limited = 0 WHERE email = ?", (email,))
+        # Only the session that proved the code becomes a full session. Any other session (a password-only sign-in
+        # someone else may hold) is ended: they'd have to sign in again, now with a code.
+        keep = self._h(current_token) if current_token else ""
+        self._q("DELETE FROM sessions WHERE email = ? AND token_hash != ?", (email, keep))
+        self._q("UPDATE sessions SET limited = 0 WHERE email = ? AND token_hash = ?", (email, keep))
         return codes
 
     def disable_two_step(self, email: str, password: str, code: str) -> None:
-        rows = self._q("SELECT password_hash FROM users WHERE email = ?", (email,))
+        rows = self._q("SELECT password_hash, role FROM users WHERE email = ?", (email,))
+        if rows and rows[0][1] == "admin":
+            raise AuthError(403, "Admins can't turn off two-step sign-in. To move it to a new phone, set it up again "
+                                 "from your account page, or ask another admin to reset it.")
         if not rows or not _bounded_verify(password or "", rows[0][0]):
             raise AuthError(403, "Your password is incorrect.")
         if not self._check_code(email, code):

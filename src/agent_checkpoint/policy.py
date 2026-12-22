@@ -12,6 +12,11 @@ from dataclasses import asdict, dataclass, field, fields
 from .models import ACTIONS
 
 
+def norm_person(identity: str) -> str:
+    """How a person's identity is compared everywhere: trimmed and lowercased (emails are case-insensitive)."""
+    return str(identity or "").strip().lower()
+
+
 @dataclass(frozen=True)
 class AgentScope:
     allowed_actions: tuple[str, ...]
@@ -34,7 +39,12 @@ class Policy:
     po_tolerance: float = 0.02
     require_po_above_cents: int = 2_500_00
     near_duplicate_days: int = 10
+    similar_invoice_days: int = 90             # nearly the same invoice number and amount (within 1%): pause
     split_window_days: int = 3
+    split_lookback_days: int = 30              # ...and bills near the limit (see check_split), this far back
+    split_near_limit: float = 0.75
+    refund_review_share: float = 0.5             # refunds over this share of what was paid: a person looks
+    spend_rise_multiple: float = 3.0             # 30-day total over this many times the vendor's highest so far (0: off)
     outlier_z: float = 4.0
     outlier_min_history: int = 8
     new_vendor_days: int = 30
@@ -47,12 +57,22 @@ class Policy:
     approvers: tuple[str, ...] = ()
     internal_domains: tuple[str, ...] = ()       # your own mail domains (forwarded invoices)
     require_two_step: bool = False               # everyone signing in with a password needs an authenticator code
+    contact_cooldown_days: int = 14              # no bank change for this long after a vendor's phone or domains change
+    release_hours: int = 24                      # a checked payment file must be released within this, or re-checked
+    allowed_list_days: int = 7                   # a partner stops accepting an allowed-accounts list after this
+    pilot_hold_limit_pct: float = 15.0           # more ordinary lines held than this: the checks don't fit the books
 
     def __post_init__(self):
         if self.mode not in ("shadow", "enforce"):
             raise ValueError("mode must be shadow or enforce")
         if self.dual_approval_cents < self.approval_limit_cents:
             raise ValueError("dual_approval_cents must be at least approval_limit_cents")
+        if not 0 < self.refund_review_share <= 1:
+            raise ValueError("refund_review_share must be over 0 and at most 1")
+        if self.spend_rise_multiple and self.spend_rise_multiple < 1:
+            raise ValueError("spend_rise_multiple must be 0 (off) or at least 1")
+        # One person, one identity: "Bob@Acme.com" and "bob@acme.com" must not count as two approvers.
+        object.__setattr__(self, "approvers", tuple(dict.fromkeys(norm_person(a) for a in self.approvers if norm_person(a))))
 
     def to_json(self) -> str:
         d = asdict(self)

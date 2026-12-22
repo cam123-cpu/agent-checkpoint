@@ -4,10 +4,10 @@ import json
 import sqlite3
 import threading
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime
 
 import pytest
-from test_web_security import PW, Client
+from test_web_security import PW, Client, register
 
 from agent_checkpoint.importers import import_history, import_vendors, map_headers, parse_date, read_payment_run
 from agent_checkpoint.server import ServerConfig, make_server
@@ -31,7 +31,7 @@ def site(tmp_path):
     gw.org.store.upsert_vendor(Vendor("V1", "Northwind Supplies", ACCT, ("northwind.com",), date(2024, 1, 1), phone="+1 555"))
     gw.org.store.upsert_vendor(Vendor("V2", "Contoso", "US0009999000111", ("contoso.com",), date(2024, 1, 1)))
     gw.org.store.upsert_po(PurchaseOrder("PO-1", "V1", 50_000_00))
-    srv = make_server(reg, "127.0.0.1", 0, ServerConfig(secure_cookies=False))
+    srv = register(make_server(reg, "127.0.0.1", 0, ServerConfig(secure_cookies=False)), reg)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     port = srv.server_address[1]
 
@@ -228,6 +228,46 @@ def test_vendor_add_edit_and_no_bank_edit(site):
                                                                      "bank_account": "US1234567890"})[0] == 403
 
 
+def test_admin_who_adds_a_vendor_cannot_approve_its_first_payments(site):
+    """Audit M-6: one admin could add a vendor with any bank account and then approve paying it."""
+    reg, gw, as_, _ = site
+    admin = as_("admin@acme.com")
+    assert admin.req("POST", "/api/web/vendors", {"vendor_id": "V9", "name": "New Co", "bank_account": "US1234567890",
+                                                  "email_domains": "newco.com"})[0] == 200
+    d = gw.submit_person({"request_id": "P9", "action": "pay", "vendor_id": "V9", "amount_cents": 900_00,
+                          "invoice_number": "N-1", "evidence": [{"kind": "invoice", "ref": "n.pdf"}]}, "admin2@acme.com")
+    assert d.verdict.value == "pause" and "new_vendor" in {f.check for f in d.findings}
+    status, body, _ = admin.req("POST", f"/api/web/tickets/{d.ticket_id}", {"approve": True})
+    assert status == 403 and "you added this vendor" in body["error"]
+    assert as_("approver@acme.com").req("POST", f"/api/web/tickets/{d.ticket_id}", {"approve": True})[0] == 200
+
+
+def test_vendor_import_cannot_backdate_a_new_vendor(site):
+    """Audit M-6: an import without created_on dated new vendors 2000-01-01, skipping the new-vendor pause and
+    making the real vendor look like the copy."""
+    reg, gw, as_, _ = site
+    store = gw.org.store
+    n, errors = import_vendors(store, "vendor_id,name,bank_account,created_on\nV7,Northwind Supplies Inc,US7777000011,"
+                                      "2001-01-01\nV8,Other Co,US8888000011,\n", gw.clock().date(), "admin@acme.com")
+    assert n == 2 and errors == []
+    assert store.vendor("V7").created_on == store.vendor("V8").created_on == gw.clock().date()
+    assert store.vendor_added_by("V7")[0] == "admin@acme.com"
+    d = gw.submit_person({"request_id": "P7", "action": "pay", "vendor_id": "V7", "amount_cents": 900_00,
+                          "invoice_number": "N-1", "evidence": [{"kind": "invoice", "ref": "n.pdf"}]}, "admin2@acme.com")
+    assert {"new_vendor", "lookalike_vendor"} <= {f.check for f in d.findings}
+    real = gw.submit_person({"request_id": "P1", "action": "pay", "vendor_id": "V1", "amount_cents": 900_00,
+                             "invoice_number": "N-2", "evidence": [{"kind": "invoice", "ref": "n.pdf"}]}, "admin2@acme.com")
+    assert "lookalike_vendor" not in {f.check for f in real.findings}
+
+
+def test_first_vendor_import_keeps_the_erp_dates(tmp_path):
+    import secrets
+    store = Store(str(tmp_path / "b.db"), secrets.token_bytes(32))
+    assert import_vendors(store, "vendor_id,name,bank_account,created_on\nV1,A,US1,2019-05-01\nV2,B,US2,\n",
+                          date(2026, 10, 1))[0] == 2
+    assert store.vendor("V1").created_on == date(2019, 5, 1) and store.vendor("V2").created_on == date(2000, 1, 1)
+
+
 def test_bank_change_requested_in_the_app_needs_another_person_and_a_call(site):
     reg, gw, as_, _ = site
     approver = as_("approver@acme.com")
@@ -237,7 +277,8 @@ def test_bank_change_requested_in_the_app_needs_another_person_and_a_call(site):
     assert approver.req("POST", f"/api/web/tickets/{d['ticket_id']}", {"approve": True, "callback_verified": True})[0] == 403
     admin = as_("admin@acme.com")
     assert admin.req("POST", f"/api/web/tickets/{d['ticket_id']}", {"approve": True})[0] == 422  # no call
-    assert admin.req("POST", f"/api/web/tickets/{d['ticket_id']}", {"approve": True, "callback_verified": True})[0] == 200
+    assert admin.req("POST", f"/api/web/tickets/{d['ticket_id']}",
+                     {"approve": True, "callback_verified": True, "called_number": "+1 555"})[0] == 200
     assert gw.org.store.vendor("V1").bank_account == "US5555000011112222"
     status, d, _ = approver.req("POST", "/api/web/vendors/V2/bank-change", {"new_account": "US5555000011112222"})
     assert d["verdict"] == "block"  # another vendor's account
@@ -286,7 +327,10 @@ def test_people_managed_in_the_app(site):
     assert Client("127.0.0.1", port).login("new.person@acme.com", r["temporary_password"])[0] == 401
     assert admin.req("POST", "/api/web/people/admin%40beta.com/disable", {})[0] == 404       # other company
     assert admin.req("POST", "/api/web/people/admin%40acme.com/disable", {})[0] == 422       # yourself
-    assert admin.req("POST", "/api/web/people", {"email": "admin@beta.com", "role": "admin"})[0] == 409
+    # Audit L-4: an email taken by another company gets the same answer as a malformed one (no enumeration).
+    taken = admin.req("POST", "/api/web/people", {"email": "admin@beta.com", "role": "admin"})
+    malformed = admin.req("POST", "/api/web/people", {"email": "not-an-email", "role": "admin"})
+    assert taken[0] == malformed[0] == 422 and taken[1] == malformed[1]
     assert admin.req("POST", "/api/web/people", {"email": "x@acme.com", "role": "owner"})[0] == 422
     assert as_("approver@acme.com").req("POST", "/api/web/people", {"email": "y@acme.com", "role": "admin"})[0] == 403
 
@@ -307,3 +351,90 @@ def test_history_import_over_the_web(site):
     assert gw.org.store.payments("V1")[0].on == date(2026, 4, 3)
     assert as_("admin@acme.com").req("POST", "/api/web/import/history?date_order=ymd", raw=csv, ctype="text/csv")[0] == 422
     assert as_("approver@acme.com").req("POST", "/api/web/import/history", raw=csv, ctype="text/csv")[0] == 403
+
+
+def test_release_and_evidence_over_the_web(site):
+    from datetime import UTC, datetime
+
+    from agent_checkpoint.release import check_release, verify
+    reg, gw, as_, _ = site
+    body = b"Vendor,Invoice,Amount\nNorthwind Supplies,N-1,100.00\nContoso,C-1,50.00\nNobody Ltd,X-1,10.00\n"
+    approver = as_("approver@acme.com")
+    status, out, _ = approver.req("POST", "/api/web/payment-run", raw=body, ctype="text/csv")
+    assert status == 200 and out["pilot"]["not_ready"] == 1
+    run_id = out["run_id"]
+    assert as_("audit@acme.com").req("POST", f"/api/web/payment-run/{run_id}/release", {})[0] == 403
+    assert as_("admin@beta.com").req("POST", f"/api/web/payment-run/{run_id}/release", {})[0] == 404  # other company
+    status, doc, _ = approver.req("POST", f"/api/web/payment-run/{run_id}/release", {})
+    assert status == 200
+    signed = verify(gw.org.signer.public_pem(), doc, "release", datetime.now(UTC))
+    assert check_release(signed, body)["release_lines"] == [2, 3]
+    assert approver.req("POST", f"/api/web/payment-run/{run_id}/lines/4/outcome", {"outcome": "fraud"})[0] == 200
+    assert approver.req("POST", f"/api/web/payment-run/{run_id}/lines/4/outcome", {"outcome": "maybe"})[0] == 422
+    assert approver.req("POST", "/api/web/misses", {"amount": "250.00", "note": "wire outside the file"})[0] == 200
+    status, ev, _ = as_("audit@acme.com").req("GET", "/api/web/evidence")
+    assert status == 200 and ev["held_fraud"] == 1 and ev["misses_recorded"] == 1 and "PUBLIC KEY" in ev["public_key"]
+    status, lst, _ = approver.req("POST", "/api/web/allowed-accounts", {})
+    assert status == 200 and lst["body"]["version"] == 1 and len(lst["body"]["accounts"]) == 2
+
+
+def test_po_import_cannot_move_or_raise_an_existing_po(site):
+    _, gw, _, _ = site
+    from agent_checkpoint.importers import import_pos
+    store = gw.org.store
+    n, errors = import_pos(store, "PO number,Vendor,Amount\nPO-1,Contoso,50000.00\nPO-1,Northwind Supplies,90000.00\n"
+                                  "PO-1,Northwind Supplies,40000.00\nPO-9,Contoso,10.00\n")
+    assert len(errors) == 2 and "another vendor" in errors[0] and "go up" in errors[1]
+    assert store.po("PO-1").vendor_id == "V1" and store.po("PO-1").amount_cents == 40_000_00
+    assert store.po("PO-9").vendor_id == "V2"
+    n, errors = import_pos(store, "PO number,Vendor,Amount,Billed\nPO-1,Northwind Supplies,40000.00,1000.00\n")
+    assert n == 0 and any("billed" in e for e in errors)
+    assert store.po("PO-1").billed_cents == 0
+
+
+def test_vendor_added_later_without_a_date_is_new(tmp_path):
+    from datetime import date as d
+    store = Store(str(tmp_path / "b.db"), b"k" * 32)
+    import_vendors(store, "name,bank account\nOld Co,US0001112223334\n")
+    assert store.vendor("V-OLDCO").created_on == d(2000, 1, 1)  # first load: long-standing vendors
+    import_vendors(store, "name,bank account\nNew Co,US0005556667778\n")
+    assert store.vendor("V-NEWCO").created_on == d.today()  # added later: new, so new-vendor checks apply
+
+
+def test_per_payment_checks_do_not_decrypt_every_vendor_and_ticket(site):
+    """Resilience: each payment decrypted every vendor (look-alike, shared-account checks) and every open ticket
+    (duplicate-pending check). Fingerprint columns (keyed hashes, never the account) are indexed instead."""
+    reg, gw, as_, _ = site
+    store = gw.org.store
+    for i in range(150):
+        store.upsert_vendor(Vendor(f"X{i}", f"Filler {i} Corp", f"US55500{i:04d}", (), date(2024, 1, 1)))
+    for i in range(30):
+        gw.submit_person({"request_id": f"T{i}", "action": "pay", "vendor_id": f"X{i}", "amount_cents": 20_000_00,
+                          "invoice_number": f"F-{i}", "evidence": [{"kind": "invoice", "ref": "f.pdf"}]}, "admin2@acme.com")
+    calls = []
+    real = store.crypto.decrypt
+    store.crypto.decrypt = lambda *a: calls.append(a[1]) or real(*a)
+    d = gw.submit_person({"request_id": "P1", "action": "pay", "vendor_id": "V1", "amount_cents": 900_00,
+                          "invoice_number": "N-1", "evidence": [{"kind": "invoice", "ref": "n.pdf"}]}, "admin2@acme.com")
+    assert d.verdict.value == "go"
+    assert len(calls) < 25, calls
+    raw = store.q("SELECT bank_fp FROM vendors WHERE vendor_id = 'V1'")[0][0]
+    assert raw and ACCT not in raw and ACCT[-4:] not in raw
+    assert store.vendor_using_account(ACCT.lower(), "V2").vendor_id == "V1"
+
+
+def test_fingerprint_columns_are_added_and_filled_for_existing_databases(tmp_path):
+    import secrets
+    key = secrets.token_bytes(32)
+    path = str(tmp_path / "b.db")
+    s = Store(path, key)
+    s.upsert_vendor(Vendor("V1", "A", ACCT, (), date(2024, 1, 1)))
+    s.add_ticket("T-1", {"request_id": "R1", "action": "pay", "vendor_id": "V1", "invoice_number": "INV-7"}, [], 1,
+                 datetime(2026, 1, 1), datetime(2026, 1, 4))
+    for sql in ("DROP INDEX vendors_bank", "DROP INDEX tickets_invoice", "ALTER TABLE vendors DROP COLUMN bank_fp",
+                "ALTER TABLE tickets DROP COLUMN invoice_fp"):
+        s.db.execute(sql)
+    s.db.close()
+    s = Store(path, key)
+    assert s.vendor_using_account(ACCT, "") is not None
+    assert s.open_ticket_for_invoice("V1", "7")["ticket_id"] == "T-1"
